@@ -1109,7 +1109,7 @@ async function selectPhoto(i) {
   document.getElementById('fname').textContent = eyeImages[i].filename;
   currentFilter = 'original';
   updateFilterUI();
-  await loadPhotoAssets();  // also resets zoom to 100% for the newly selected photo
+  await loadPhotoAssets(true);  // preserve current zoom while moving within the same eye
 }
 
 document.getElementById('prev-photo').addEventListener('click', () => selectPhoto(activePhotoIdx - 1));
@@ -1123,7 +1123,11 @@ async function fetchMask() {
   return loadImg(URL.createObjectURL(await resp.blob()));
 }
 
-async function loadPhotoAssets() {
+async function loadPhotoAssets(preserveZoom = false) {
+  const savedZoomIndex = zoomIndex;
+  const savedScrollLeft = viewport.scrollLeft;
+  const savedScrollTop  = viewport.scrollTop;
+
   const t = Date.now();
   const [imgOrig, imgSharp, imgGray, imgSat, msk] = await Promise.all([
     loadImg('/image_variant?f=original&t='        + t),
@@ -1145,7 +1149,16 @@ async function loadPhotoAssets() {
   viewport.style.width  = baseDisplayWidth + 'px';
   viewport.style.height = baseDisplayHeight + 'px';
   canvas.style.display = 'block';
-  resetZoom();
+
+  if (preserveZoom) {
+    zoomIndex = Math.max(0, Math.min(savedZoomIndex, ZOOM_LEVELS.length - 1));
+    applyZoom();
+    viewport.scrollLeft = savedScrollLeft;
+    viewport.scrollTop  = savedScrollTop;
+  } else {
+    resetZoom();
+  }
+
   redraw();
 }
 
@@ -1711,4 +1724,3 @@ if __name__ == "__main__":
     print("Open http://localhost:8080")
     threading.Timer(1.0, lambda: webbrowser.open("http://localhost:8080")).start()
     app.run(host="127.0.0.1", port=8080, debug=False, threaded=True)
-
