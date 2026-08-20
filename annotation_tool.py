@@ -2,9 +2,6 @@
 """
 Annotation tool for drawing follicle masks from scratch.
 
-CB modded to use "Replaced the Tkinter folder/file pickers with native macOS AppleScript dialogs"
-Adds ability to consider all images from an eye in a carousel and the ability to zoom in.
-
 Run from any directory. Open http://localhost:8080
 
 Creates ./annotations/images/, ./annotations/masks/, keep.csv, discard.csv,
@@ -44,9 +41,38 @@ EYE_GRADES_HEADER = [
     "eye_id", "side", "decision", "image_count", "image_paths", "mask_paths",
     "tf", "confidence", "notes", "ti", "ti_confidence"
 ]
-REF_IMAGES      = {
-    "sticker-22": os.path.join(CWD, "sticker-22.jpg"),
-    "21":         os.path.join(CWD, "21.JPG"),
+SCRIPT_DIR = os.path.dirname(os.path.abspath(__file__))
+
+def find_reference_image(stem):
+    """Find a reference image beside the script or in the launch directory.
+
+    Matching is case-insensitive and accepts common JPEG/PNG extensions so the
+    exemplars still load when the script is launched from a different folder.
+    """
+    search_dirs = []
+    for directory in (SCRIPT_DIR, CWD):
+        if directory not in search_dirs:
+            search_dirs.append(directory)
+
+    allowed_exts = {".jpg", ".jpeg", ".png"}
+    stem_lower = stem.lower()
+
+    for directory in search_dirs:
+        try:
+            for fname in os.listdir(directory):
+                base, ext = os.path.splitext(fname)
+                if base.lower() == stem_lower and ext.lower() in allowed_exts:
+                    candidate = os.path.join(directory, fname)
+                    if os.path.isfile(candidate):
+                        return candidate
+        except OSError:
+            pass
+
+    return None
+
+REF_IMAGES = {
+    "sticker-22": find_reference_image("sticker-22"),
+    "21":         find_reference_image("21"),
 }
 
 app   = Flask(__name__)
@@ -714,7 +740,7 @@ let deleteBoxAnchor    = null;
 let pending            = false;
 const DRAG_THRESHOLD   = 5;
 
-const ZOOM_LEVELS = [1.0, 1.5, 2.0];
+const ZOOM_LEVELS = [1.0, 1.5, 2.0, 2.5];
 let zoomIndex = 0;
 let baseDisplayWidth  = 0;
 let baseDisplayHeight = 0;
@@ -1270,7 +1296,7 @@ canvas.addEventListener('mouseup', e => {
     addDragClientStart = null;
 
     if (clientDistance <= DRAG_THRESHOLD) {
-      // A click zooms 100% -> 150% -> 200% -> 100%.
+      // A click zooms 100% -> 150% -> 200% -> 250% -> 100%.
       cycleZoom(e.clientX, e.clientY);
       redraw();
     } else if (r > 0) {
@@ -1331,6 +1357,14 @@ document.addEventListener('keydown', e => {
     case '2': setFilter('sharpen');          break;
     case '3': setFilter('grayscale_green');  break;
     case '4': setFilter('sat_heatmap');      break;
+    case 'ArrowLeft':
+      e.preventDefault();
+      selectPhoto(activePhotoIdx - 1);
+      break;
+    case 'ArrowRight':
+      e.preventDefault();
+      selectPhoto(activePhotoIdx + 1);
+      break;
     case '[': selectPhoto(activePhotoIdx - 1);  break;
     case ']': selectPhoto(activePhotoIdx + 1);  break;
   }
@@ -1507,6 +1541,7 @@ def serve_file():
 def ref_img(name):
     path = REF_IMAGES.get(name)
     if not path or not os.path.isfile(path):
+        print(f"Reference image not found: {name!r}. Searched SCRIPT_DIR={SCRIPT_DIR!r} and CWD={CWD!r}")
         return "not found", 404
     return send_file(path)
 
