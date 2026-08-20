@@ -8,7 +8,8 @@ Creates ./annotations/images/, ./annotations/masks/, keep.csv, discard.csv,
 and grades.csv in the current working directory on startup.
 
 Controls:
-  a         — add mode (default): click+drag to draw a follicle circle
+  v         — view mode (default): click to zoom, drag to pan/re-center
+  a         — add mode: click+drag to draw a follicle circle
   e         — erase mode: click a blob to erase it; drag a box to erase all inside
   g         — toggle mask overlay on/off
   k         — keep  (saves image + drawn mask + grading form to annotations/)
@@ -403,6 +404,7 @@ HTML = """\
   .badge        { padding: 2px 10px; border-radius: 4px; font-weight: bold; }
   .badge-erase  { background: #c0392b; color: #fff; }
   .badge-add    { background: #27ae60; color: #fff; }
+  .badge-view   { background: #7f8c8d; color: #fff; }
   .badge-on     { background: #2980b9; color: #fff; }
   .badge-off    { background: #555;    color: #aaa; }
 
@@ -688,6 +690,7 @@ HTML = """\
   </div><!-- /main-row -->
 
   <div id="keys">
+    <span class="key-item"><kbd>v</kbd> view / pan</span>
     <span class="key-item"><kbd>a</kbd> add follicle</span>
     <span class="key-item"><kbd>e</kbd> erase mode</span>
     <span class="key-item"><kbd>g</kbd> toggle mask</span>
@@ -733,10 +736,11 @@ const viewport = document.getElementById('canvas-viewport');
 let baseImg         = null;
 let maskImg         = null;
 let showMask        = true;
-let editMode        = 'add';
+let editMode        = 'view';
 let dragStart          = null;
 let addDragClientStart = null;
 let deleteBoxAnchor    = null;
+let viewPanAnchor      = null;
 let pending            = false;
 const DRAG_THRESHOLD   = 5;
 
@@ -997,10 +1001,14 @@ function updateModeUI() {
     badge.textContent   = 'ERASE';
     badge.className     = 'badge badge-erase';
     canvas.style.cursor = 'crosshair';
-  } else {
+  } else if (editMode === 'add') {
     badge.textContent   = 'ADD';
     badge.className     = 'badge badge-add';
     canvas.style.cursor = 'cell';
+  } else {
+    badge.textContent   = 'VIEW';
+    badge.className     = 'badge badge-view';
+    canvas.style.cursor = ZOOM_LEVELS[zoomIndex] > 1 ? 'grab' : 'default';
   }
 }
 
@@ -1029,6 +1037,7 @@ function applyZoom() {
   canvas.style.width  = Math.round(baseDisplayWidth  * factor) + 'px';
   canvas.style.height = Math.round(baseDisplayHeight * factor) + 'px';
   updateZoomUI();
+  updateModeUI();
 }
 
 function resetZoom() {
@@ -1185,7 +1194,7 @@ async function load() {
   document.getElementById('fname').textContent = d.filename;
 
   // Reset mode, filter, and grading form once per new eye.
-  editMode      = 'add';
+  editMode      = 'view';
   currentFilter = 'original';
   updateModeUI();
   updateMaskUI();
@@ -1272,8 +1281,16 @@ canvas.addEventListener('mousedown', e => {
   if (editMode === 'add') {
     dragStart = pos;
     addDragClientStart = { clientX: e.clientX, clientY: e.clientY };
-  } else {
+  } else if (editMode === 'delete') {
     deleteBoxAnchor = { clientX: e.clientX, clientY: e.clientY, imgPos: pos };
+  } else {
+    viewPanAnchor = {
+      clientX: e.clientX,
+      clientY: e.clientY,
+      scrollLeft: viewport.scrollLeft,
+      scrollTop: viewport.scrollTop,
+    };
+    canvas.style.cursor = ZOOM_LEVELS[zoomIndex] > 1 ? 'grabbing' : 'default';
   }
 });
 
@@ -1293,6 +1310,11 @@ canvas.addEventListener('mousemove', e => {
         x1: Math.max(a.x, pos.x), y1: Math.max(a.y, pos.y),
       });
     }
+  } else if (editMode === 'view' && viewPanAnchor) {
+    const dx = e.clientX - viewPanAnchor.clientX;
+    const dy = e.clientY - viewPanAnchor.clientY;
+    viewport.scrollLeft = viewPanAnchor.scrollLeft - dx;
+    viewport.scrollTop  = viewPanAnchor.scrollTop - dy;
   }
 });
 
@@ -1302,18 +1324,10 @@ canvas.addEventListener('mouseup', e => {
     const r   = Math.round(Math.hypot(pos.x - dragStart.x, pos.y - dragStart.y));
     const cx  = dragStart.x;
     const cy  = dragStart.y;
-    const clientDistance = addDragClientStart
-      ? Math.hypot(e.clientX - addDragClientStart.clientX, e.clientY - addDragClientStart.clientY)
-      : 0;
     dragStart = null;
     addDragClientStart = null;
 
-    if (clientDistance <= DRAG_THRESHOLD) {
-      // A click zooms 100% -> 150% -> 200% -> 250% -> 100%.
-      cycleZoom(e.clientX, e.clientY);
-      redraw();
-    } else if (r > 0) {
-      // A drag still draws a follicle circle at any zoom level.
+    if (r > 0) {
       applyEdit({ action: 'add', x: cx, y: cy, r });
     } else {
       redraw();
@@ -1334,6 +1348,16 @@ canvas.addEventListener('mouseup', e => {
     } else {
       applyEdit({ action: 'delete', x: anchor.imgPos.x, y: anchor.imgPos.y });
     }
+  } else if (editMode === 'view' && viewPanAnchor) {
+    const dx = e.clientX - viewPanAnchor.clientX;
+    const dy = e.clientY - viewPanAnchor.clientY;
+    const moved = Math.hypot(dx, dy) > DRAG_THRESHOLD;
+    viewPanAnchor = null;
+    updateModeUI();
+    if (!moved) {
+      // A click zooms 100% -> 150% -> 200% -> 250% -> 100%.
+      cycleZoom(e.clientX, e.clientY);
+    }
   }
 });
 
@@ -1343,7 +1367,14 @@ canvas.addEventListener('mouseleave', () => {
     addDragClientStart = null;
     redraw();
   }
-  if (deleteBoxAnchor) { deleteBoxAnchor = null; redraw(); }
+  if (deleteBoxAnchor) {
+    deleteBoxAnchor = null;
+    redraw();
+  }
+  if (viewPanAnchor) {
+    viewPanAnchor = null;
+    updateModeUI();
+  }
 });
 
 // ── Keyboard events ───────────────────────────────────────────────────────────
@@ -1364,6 +1395,7 @@ document.addEventListener('keydown', e => {
       break;
     case 'e': editMode = 'delete'; updateModeUI(); break;
     case 'a': editMode = 'add';    updateModeUI(); break;
+    case 'v': editMode = 'view';   updateModeUI(); break;
     case 'k': promptDecide('keep');    break;   // blocked internally if form incomplete
     case 'd': promptDecide('discard'); break;
     case '1': setFilter('original');         break;
