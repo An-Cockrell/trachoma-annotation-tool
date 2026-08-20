@@ -13,6 +13,10 @@ Controls:
   g         — toggle mask overlay on/off
   k         — keep  (saves image + drawn mask + grading form to annotations/)
   d         — discard
+  1         — show original image
+  2         — show sharpened image
+  3         — show grayscale-green image
+  4         — show saturation heatmap image
 """
 
 import os
