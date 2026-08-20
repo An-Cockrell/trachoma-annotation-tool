@@ -1,6 +1,9 @@
+Native MacOS dialog
 #!/usr/bin/env python3
 """
-Annotation tool for drawing follicle masks from scratch.
+Annotation tool for drawing follicle masks from scratch. 
+
+CB modded to use "Replaced the Tkinter folder/file pickers with native macOS AppleScript dialogs"
 
 Run from any directory. Open http://localhost:8080
 
@@ -13,10 +16,6 @@ Controls:
   g         — toggle mask overlay on/off
   k         — keep  (saves image + drawn mask + grading form to annotations/)
   d         — discard
-  1         — show original image
-  2         — show sharpened image
-  3         — show grayscale-green image
-  4         — show saturation heatmap image
 """
 
 import os
@@ -689,14 +688,32 @@ async function loadFolder(folder) {
   setError('');
   document.getElementById('folder-path').textContent = folder;
 
-  const res = await fetch('/load_folder', {
-    method:  'POST',
-    headers: { 'Content-Type': 'application/json' },
-    body:    JSON.stringify({ folder: folder.trim() }),
-  }).then(r => r.json());
+  try {
+    const response = await fetch('/load_folder', {
+      method:  'POST',
+      headers: { 'Content-Type': 'application/json' },
+      body:    JSON.stringify({ folder: folder.trim() }),
+    });
 
-  if (res.error) { setError(res.error); return; }
-  startAnnotating(folder, res);
+    const text = await response.text();
+    let res;
+    try {
+      res = JSON.parse(text);
+    } catch (err) {
+      console.error('Server response:', text);
+      setError('Python encountered an error while loading the folder. Check Terminal for details.');
+      return;
+    }
+
+    if (!response.ok || res.error) {
+      setError(res.error || 'Unable to load folder.');
+      return;
+    }
+    startAnnotating(folder, res);
+  } catch (err) {
+    console.error(err);
+    setError('Could not communicate with the Python server: ' + err);
+  }
 }
 
 async function loadTxt(path) {
@@ -704,14 +721,32 @@ async function loadTxt(path) {
   setError('');
   document.getElementById('folder-path').textContent = path;
 
-  const res = await fetch('/load_txt', {
-    method:  'POST',
-    headers: { 'Content-Type': 'application/json' },
-    body:    JSON.stringify({ path: path.trim() }),
-  }).then(r => r.json());
+  try {
+    const response = await fetch('/load_txt', {
+      method:  'POST',
+      headers: { 'Content-Type': 'application/json' },
+      body:    JSON.stringify({ path: path.trim() }),
+    });
 
-  if (res.error) { setError(res.error); return; }
-  startAnnotating(path, res);
+    const text = await response.text();
+    let res;
+    try {
+      res = JSON.parse(text);
+    } catch (err) {
+      console.error('Server response:', text);
+      setError('Python encountered an error while loading the image list. Check Terminal for details.');
+      return;
+    }
+
+    if (!response.ok || res.error) {
+      setError(res.error || 'Unable to load image list.');
+      return;
+    }
+    startAnnotating(path, res);
+  } catch (err) {
+    console.error(err);
+    setError('Could not communicate with the Python server: ' + err);
+  }
 }
 
 function startAnnotating(label, res) {
@@ -1042,38 +1077,53 @@ def index():
 
 @app.route("/browse")
 def browse():
+    """Open the native macOS folder chooser without Tkinter.
+
+    Tkinter dialogs can block a single-threaded Flask server on macOS.
+    AppleScript gives us the native Finder dialog and returns a POSIX path.
+    """
     try:
-        import tkinter as tk
-        from tkinter import filedialog
-        root = tk.Tk()
-        root.withdraw()
-        root.wm_attributes("-topmost", True)
-        root.lift()
-        root.update()
-        folder = filedialog.askdirectory(parent=root, title="Select Image Folder")
-        root.destroy()
-        return jsonify({"folder": folder or "", "error": None})
+        import subprocess
+
+        result = subprocess.run(
+            [
+                "osascript",
+                "-e",
+                'POSIX path of (choose folder with prompt "Select Image Folder")',
+            ],
+            capture_output=True,
+            text=True,
+        )
+
+        if result.returncode != 0:
+            # AppleScript returns a non-zero exit code when the user cancels.
+            return jsonify({"folder": "", "error": None})
+
+        return jsonify({"folder": result.stdout.strip(), "error": None})
     except Exception as exc:
         return jsonify({"folder": "", "error": str(exc)})
 
 
 @app.route("/browse_file")
 def browse_file():
+    """Open the native macOS file chooser for a .txt image list."""
     try:
-        import tkinter as tk
-        from tkinter import filedialog
-        root = tk.Tk()
-        root.withdraw()
-        root.wm_attributes("-topmost", True)
-        root.lift()
-        root.update()
-        path = filedialog.askopenfilename(
-            parent=root,
-            title="Select image-list .txt file",
-            filetypes=[("Text files", "*.txt"), ("All files", "*.*")],
+        import subprocess
+
+        script = (
+            'POSIX path of (choose file with prompt "Select image-list .txt file" '
+            'of type {"txt"})'
         )
-        root.destroy()
-        return jsonify({"path": path or "", "error": None})
+        result = subprocess.run(
+            ["osascript", "-e", script],
+            capture_output=True,
+            text=True,
+        )
+
+        if result.returncode != 0:
+            return jsonify({"path": "", "error": None})
+
+        return jsonify({"path": result.stdout.strip(), "error": None})
     except Exception as exc:
         return jsonify({"path": "", "error": str(exc)})
 
@@ -1105,7 +1155,18 @@ def load_txt():
     })
 
     if queue:
-        load_current(STATE)
+        try:
+            load_current(STATE)
+        except Exception as exc:
+            import traceback
+            traceback.print_exc()
+            STATE["ready"] = False
+            return jsonify({
+                "error": (
+                    "Could not load/process the first image: "
+                    f"{os.path.basename(queue[0])}: {type(exc).__name__}: {exc}"
+                )
+            }), 500
 
     return jsonify({
         "total":     len(images),
@@ -1139,7 +1200,18 @@ def load_folder():
     })
 
     if queue:
-        load_current(STATE)
+        try:
+            load_current(STATE)
+        except Exception as exc:
+            import traceback
+            traceback.print_exc()
+            STATE["ready"] = False
+            return jsonify({
+                "error": (
+                    "Could not load/process the first image: "
+                    f"{os.path.basename(queue[0])}: {type(exc).__name__}: {exc}"
+                )
+            }), 500
 
     return jsonify({
         "total":     len(images),
@@ -1294,4 +1366,5 @@ if __name__ == "__main__":
     print(f"Annotations output: {ANNOTATIONS_DIR}")
     print("Open http://localhost:8080")
     threading.Timer(1.0, lambda: webbrowser.open("http://localhost:8080")).start()
-    app.run(host="0.0.0.0", port=8080, debug=False, threaded=False)
+    app.run(host="127.0.0.1", port=8080, debug=False, threaded=True)
+
