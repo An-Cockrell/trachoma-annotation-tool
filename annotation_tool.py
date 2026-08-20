@@ -1,9 +1,9 @@
-Native MacOS dialog
 #!/usr/bin/env python3
 """
-Annotation tool for drawing follicle masks from scratch. 
+Annotation tool for drawing follicle masks from scratch.
 
 CB modded to use "Replaced the Tkinter folder/file pickers with native macOS AppleScript dialogs"
+Adds ability to consider all images from an eye in a carousel and the ability to zoom in.
 
 Run from any directory. Open http://localhost:8080
 
@@ -23,6 +23,7 @@ import io
 import csv
 import shutil
 import threading
+import re
 import webbrowser
 
 import cv2 as cv
@@ -36,9 +37,13 @@ IMAGES_OUT_DIR  = os.path.join(ANNOTATIONS_DIR, "images")
 MASKS_OUT_DIR   = os.path.join(ANNOTATIONS_DIR, "masks")
 KEEP_CSV        = "keep.csv"
 DISCARD_CSV     = "discard.csv"
-GRADES_CSV      = "grades.csv"
+GRADES_CSV      = "grades.csv"            # legacy photo-level file; no longer written
+EYE_GRADES_CSV  = "eye_grades.csv"        # one row per eye review
 CSV_HEADER      = ["image_path", "mask_path"]
-GRADES_HEADER   = ["image_name", "image_path", "mask_path", "tf", "confidence", "notes", "ti", "ti_confidence"]
+EYE_GRADES_HEADER = [
+    "eye_id", "side", "decision", "image_count", "image_paths", "mask_paths",
+    "tf", "confidence", "notes", "ti", "ti_confidence"
+]
 REF_IMAGES      = {
     "sticker-22": os.path.join(CWD, "sticker-22.jpg"),
     "21":         os.path.join(CWD, "21.JPG"),
@@ -163,31 +168,54 @@ def append_row(csv_name, image_path, mask_path):
         w.writerow({"image_path": image_path, "mask_path": mask_path or ""})
 
 
-def append_grades_row(image_name, image_path, mask_path, tf, confidence, notes, ti, ti_confidence):
-    fpath    = os.path.join(ANNOTATIONS_DIR, GRADES_CSV)
+def append_eye_grades_row(eye_id, side, decision, image_paths, mask_paths,
+                          tf=None, confidence=None, notes="", ti=None, ti_confidence=None):
+    """Append one grading/decision row for an entire eye."""
+    fpath    = os.path.join(ANNOTATIONS_DIR, EYE_GRADES_CSV)
     new_file = not os.path.exists(fpath)
     with open(fpath, "a", newline="") as f:
-        w = csv.DictWriter(f, fieldnames=GRADES_HEADER)
+        w = csv.DictWriter(f, fieldnames=EYE_GRADES_HEADER)
         if new_file:
             w.writeheader()
         w.writerow({
-            "image_name":    image_name,
-            "image_path":    image_path,
-            "mask_path":     mask_path,
-            "tf":            "true" if tf else "false",
-            "confidence":    str(confidence),
-            "notes":         notes or "",
-            "ti":            "true" if ti else "false",
-            "ti_confidence": "" if ti_confidence is None else str(ti_confidence),
+            "eye_id":         eye_id,
+            "side":           side or "",
+            "decision":       decision,
+            "image_count":    len(image_paths),
+            "image_paths":    "|".join(image_paths),
+            "mask_paths":     "|".join(mask_paths),
+            "tf":             "" if tf is None else ("true" if tf else "false"),
+            "confidence":     "" if confidence is None else str(confidence),
+            "notes":          notes or "",
+            "ti":             "" if ti is None else ("true" if ti else "false"),
+            "ti_confidence":  "" if ti_confidence is None else str(ti_confidence),
         })
+
+
+def load_reviewed_eye_keys():
+    """Return internal eye keys already reviewed by this eye-level version."""
+    reviewed = set()
+    fpath = os.path.join(ANNOTATIONS_DIR, EYE_GRADES_CSV)
+    if os.path.exists(fpath):
+        with open(fpath, newline="") as f:
+            for row in csv.DictReader(f):
+                eye_id = (row.get("eye_id") or "").strip()
+                side   = (row.get("side") or "").strip().upper()
+                if eye_id:
+                    reviewed.add((eye_id, side))
+    return reviewed
 
 
 # ── Image helpers ──────────────────────────────────────────────────────────────
 
+def natural_key(text):
+    return [int(p) if p.isdigit() else p.lower() for p in re.split(r"(\d+)", text)]
+
+
 def load_images_from_folder(image_folder):
     exts = {".jpg", ".jpeg", ".png", ".bmp", ".tiff", ".tif"}
     images = []
-    for fname in sorted(os.listdir(image_folder)):
+    for fname in sorted(os.listdir(image_folder), key=natural_key):
         if os.path.splitext(fname)[1].lower() not in exts:
             continue
         images.append(os.path.join(image_folder, fname))
@@ -209,14 +237,95 @@ def load_images_from_txt(txt_path):
     return images
 
 
-def load_current(s):
-    img_path = s["queue"][s["idx"]]
+def infer_eye_identity(img_path):
+    """
+    Infer eye grouping from filename. Recognizes short and long side markers, e.g.:
+      1234567890_R_1.jpg
+      1234567890_R_2-a.jpg
+      1234567890_RIGHT_1-c.jpg
+      1234567890_L_1.jpg
+      1234567890_LEFT_2.jpg
+
+    R and RIGHT are normalized to side "R"; L and LEFT to "L".
+    Anything after the image sequence number (for example "-c") is ignored
+    for eye grouping. Thus ID_R_1 and ID_RIGHT_1-c belong to the same eye
+    when their subject ID is the same.
+
+    Returns (eye_id, side). If no recognizable eye-side marker is found, the
+    image is intentionally treated as its own one-photo eye so unrelated files
+    are never merged.
+    """
+    stem = os.path.splitext(os.path.basename(img_path))[0]
+
+    # Match a side marker near the end of the filename, optionally followed by
+    # a numeric image sequence and any suffix such as "-c" or "_alt".
+    m = re.match(
+        r"^(.*?)[_\-\s]+(RIGHT|LEFT|R|L)(?:[_\-\s]+(\d+)(?:[-_].*)?)?$",
+        stem,
+        flags=re.IGNORECASE,
+    )
+
+    if m:
+        subject = m.group(1).rstrip("_- ")
+        side_token = m.group(2).upper()
+        side = "R" if side_token in {"R", "RIGHT"} else "L"
+        return f"{subject}_{side}", side
+
+    return stem, ""
+
+
+def group_images_by_eye(images):
+    groups = []
+    index = {}
+    for path in images:
+        eye_id, side = infer_eye_identity(path)
+        # Keep directory in the internal key so identical names in different
+        # folders do not get merged when loading a .txt list.
+        internal_key = (os.path.normcase(os.path.abspath(os.path.dirname(path))), eye_id, side)
+        if internal_key not in index:
+            index[internal_key] = len(groups)
+            groups.append({
+                "eye_id": eye_id,
+                "side": side,
+                "review_key": (eye_id, side),
+                "images": [],
+            })
+        groups[index[internal_key]]["images"].append(path)
+    for g in groups:
+        g["images"].sort(key=lambda p: natural_key(os.path.basename(p)))
+    return groups
+
+
+def blank_mask_for_image(img_path):
     with Image.open(img_path) as im:
-        im   = ImageOps.exif_transpose(im)
+        im = ImageOps.exif_transpose(im)
         W, H = im.size
-    s["current_mask"]     = np.zeros((H, W), dtype=np.uint8)
-    s["current_image"]    = img_path
+    return np.zeros((H, W), dtype=np.uint8)
+
+
+def load_current_photo(s, photo_idx=None):
+    group = s["queue"][s["idx"]]
+    if photo_idx is None:
+        photo_idx = s.get("photo_idx", 0)
+    photo_idx = max(0, min(int(photo_idx), len(group["images"]) - 1))
+    img_path = group["images"][photo_idx]
+
+    s["photo_idx"] = photo_idx
+    s["current_image"] = img_path
+    if img_path not in s["current_masks"]:
+        s["current_masks"][img_path] = blank_mask_for_image(img_path)
+    s["current_mask"] = s["current_masks"][img_path]
     s["current_variants"] = compute_filter_variants(img_path)
+
+
+def load_current(s):
+    """Initialize the current eye and load its first photo."""
+    s["photo_idx"] = 0
+    s["current_masks"] = {}
+    s["current_mask"] = None
+    s["current_image"] = None
+    s["current_variants"] = None
+    load_current_photo(s, 0)
 
 
 def mask_to_rgba_png_bytes(mask_u8):
@@ -274,10 +383,27 @@ HTML = """\
   /* ── Main row: canvas + grade panel ── */
   #main-row { display: flex; gap: 20px; justify-content: center; align-items: flex-start; }
   #canvas-col { display: flex; flex-direction: column; align-items: center; }
-  canvas { display: block;
-           max-width: 700px; max-height: 700px;
-           border: 2px solid #444; cursor: cell; }
+  #canvas-viewport {
+    overflow: auto;
+    max-width: 700px;
+    max-height: 700px;
+    border: 2px solid #444;
+    background: #111;
+  }
+  canvas { display: block; cursor: cell; }
   #btns  { margin-top: 14px; display: flex; gap: 30px; justify-content: center; }
+
+  /* ── Same-eye photo carousel ── */
+  #carousel-wrap { width: min(700px, 100%); margin-top: 12px; }
+  #carousel-title { font-size: .75em; color: #777; margin-bottom: 7px; }
+  #carousel-row { display: flex; align-items: center; gap: 8px; }
+  #carousel { display: flex; gap: 8px; overflow-x: auto; padding: 4px 2px 8px; flex: 1; }
+  .thumb-btn { padding: 0; background: transparent; border: 2px solid #444; border-radius: 5px;
+               flex: 0 0 auto; overflow: hidden; width: 92px; height: 72px; }
+  .thumb-btn.active { border-color: #4CAF50; }
+  .thumb-btn img { width: 100%; height: 100%; object-fit: cover; display: block; }
+  .carousel-nav { padding: 8px 11px; background: #444; color: #ddd; flex: 0 0 auto; }
+  .carousel-nav:disabled { opacity: .35; cursor: default; }
 
   /* ── Reference panel (left) ── */
   #ref-panel {
@@ -454,6 +580,7 @@ HTML = """\
     <span>Mode: <span id="mode-badge" class="badge badge-add">ADD</span></span>
     <span>Mask: <span id="mask-badge" class="badge badge-on">ON</span></span>
     <span>Filter: <span id="filter-badge" class="badge badge-off">ORIGINAL</span></span>
+    <span>Zoom: <span id="zoom-badge" class="badge badge-off">100%</span></span>
   </div>
 
   <!-- Main row: ref panel | canvas | grade panel -->
@@ -465,7 +592,17 @@ HTML = """\
     </div>
 
     <div id="canvas-col">
-      <canvas id="c"></canvas>
+      <div id="canvas-viewport">
+        <canvas id="c"></canvas>
+      </div>
+      <div id="carousel-wrap">
+        <div id="carousel-title">Photos from this eye</div>
+        <div id="carousel-row">
+          <button class="carousel-nav" id="prev-photo" type="button">&#9664;</button>
+          <div id="carousel"></div>
+          <button class="carousel-nav" id="next-photo" type="button">&#9654;</button>
+        </div>
+      </div>
       <div id="btns">
         <button id="bdisc" onclick="promptDecide('discard')">Discard (d)</button>
         <button id="bkeep" onclick="promptDecide('keep')" disabled>Keep (k)</button>
@@ -534,6 +671,7 @@ HTML = """\
     <span class="key-item"><kbd>2</kbd> sharpen</span>
     <span class="key-item"><kbd>3</kbd> gray-green</span>
     <span class="key-item"><kbd>4</kbd> sat-map</span>
+    <span class="key-item"><kbd>[</kbd>/<kbd>]</kbd> previous/next photo</span>
   </div>
   <div id="done">
     <div id="done-msg"></div>
@@ -562,20 +700,29 @@ HTML = """\
 </div>
 
 <script>
-const canvas = document.getElementById('c');
-const ctx    = canvas.getContext('2d');
+const canvas   = document.getElementById('c');
+const ctx      = canvas.getContext('2d');
+const viewport = document.getElementById('canvas-viewport');
 
 let baseImg         = null;
 let maskImg         = null;
 let showMask        = true;
 let editMode        = 'add';
-let dragStart       = null;
-let deleteBoxAnchor = null;
-let pending         = false;
-const DRAG_THRESHOLD = 5;
+let dragStart          = null;
+let addDragClientStart = null;
+let deleteBoxAnchor    = null;
+let pending            = false;
+const DRAG_THRESHOLD   = 5;
+
+const ZOOM_LEVELS = [1.0, 1.5, 2.0];
+let zoomIndex = 0;
+let baseDisplayWidth  = 0;
+let baseDisplayHeight = 0;
 
 let currentFilter  = 'original';
 let filterVariants = {};
+let eyeImages      = [];
+let activePhotoIdx = 0;
 
 // ── Form validation ───────────────────────────────────────────────────────────
 
@@ -751,9 +898,9 @@ async function loadTxt(path) {
 
 function startAnnotating(label, res) {
   document.getElementById('folder-stats').textContent =
-    res.total + ' images found  |  ' +
-    res.seen  + ' already reviewed  |  ' +
-    res.remaining + ' remaining';
+    res.total_images + ' images in ' + res.total + ' eyes  |  ' +
+    res.seen  + ' eyes already reviewed  |  ' +
+    res.remaining + ' eyes remaining';
 
   document.getElementById('loader').style.display    = 'none';
   document.getElementById('annotator').style.display = 'block';
@@ -844,6 +991,42 @@ function updateFilterUI() {
   badge.className   = currentFilter === 'original' ? 'badge badge-off' : 'badge badge-on';
 }
 
+function updateZoomUI() {
+  const pct = Math.round(ZOOM_LEVELS[zoomIndex] * 100);
+  const badge = document.getElementById('zoom-badge');
+  badge.textContent = pct + '%';
+  badge.className = zoomIndex === 0 ? 'badge badge-off' : 'badge badge-on';
+}
+
+function applyZoom() {
+  const factor = ZOOM_LEVELS[zoomIndex];
+  canvas.style.width  = Math.round(baseDisplayWidth  * factor) + 'px';
+  canvas.style.height = Math.round(baseDisplayHeight * factor) + 'px';
+  updateZoomUI();
+}
+
+function resetZoom() {
+  zoomIndex = 0;
+  if (baseDisplayWidth > 0 && baseDisplayHeight > 0) applyZoom();
+  viewport.scrollLeft = 0;
+  viewport.scrollTop  = 0;
+}
+
+function cycleZoom(clientX, clientY) {
+  const oldRect = canvas.getBoundingClientRect();
+  const imageXFraction = oldRect.width  > 0 ? (clientX - oldRect.left) / oldRect.width  : 0.5;
+  const imageYFraction = oldRect.height > 0 ? (clientY - oldRect.top)  / oldRect.height : 0.5;
+
+  zoomIndex = (zoomIndex + 1) % ZOOM_LEVELS.length;
+  applyZoom();
+
+  // Keep the clicked region near the center of the viewport after zooming.
+  const newDisplayW = baseDisplayWidth  * ZOOM_LEVELS[zoomIndex];
+  const newDisplayH = baseDisplayHeight * ZOOM_LEVELS[zoomIndex];
+  viewport.scrollLeft = Math.max(0, imageXFraction * newDisplayW - viewport.clientWidth  / 2);
+  viewport.scrollTop  = Math.max(0, imageYFraction * newDisplayH - viewport.clientHeight / 2);
+}
+
 function setFilter(f) {
   if (!filterVariants[f]) return;
   currentFilter = f;
@@ -851,6 +1034,60 @@ function setFilter(f) {
   updateFilterUI();
   redraw();
 }
+
+// ── Same-eye photo carousel ──────────────────────────────────────────────────
+
+function renderCarousel(images, activeIdx) {
+  eyeImages = images || [];
+  activePhotoIdx = activeIdx || 0;
+  const strip = document.getElementById('carousel');
+  strip.innerHTML = '';
+
+  eyeImages.forEach((item, i) => {
+    const btn = document.createElement('button');
+    btn.type = 'button';
+    btn.className = 'thumb-btn' + (i === activePhotoIdx ? ' active' : '');
+    btn.title = item.filename;
+
+    const img = document.createElement('img');
+    img.src = '/thumbnail?i=' + i + '&t=' + Date.now();
+    img.alt = item.filename;
+    btn.appendChild(img);
+    btn.addEventListener('click', () => selectPhoto(i));
+    strip.appendChild(btn);
+  });
+  updateCarouselNav();
+}
+
+function updateCarouselNav() {
+  document.getElementById('prev-photo').disabled = activePhotoIdx <= 0;
+  document.getElementById('next-photo').disabled = activePhotoIdx >= eyeImages.length - 1;
+  document.querySelectorAll('.thumb-btn').forEach((b, i) => {
+    b.classList.toggle('active', i === activePhotoIdx);
+  });
+}
+
+async function selectPhoto(i) {
+  if (pending || i < 0 || i >= eyeImages.length || i === activePhotoIdx) return;
+  const resp = await fetch('/select_photo', {
+    method: 'POST',
+    headers: { 'Content-Type': 'application/json' },
+    body: JSON.stringify({ index: i }),
+  });
+  if (!resp.ok) {
+    console.error(await resp.text());
+    return;
+  }
+  activePhotoIdx = i;
+  updateCarouselNav();
+  document.getElementById('fname').textContent = eyeImages[i].filename;
+  currentFilter = 'original';
+  updateFilterUI();
+  await loadPhotoAssets();  // also resets zoom to 100% for the newly selected photo
+}
+
+document.getElementById('prev-photo').addEventListener('click', () => selectPhoto(activePhotoIdx - 1));
+document.getElementById('next-photo').addEventListener('click', () => selectPhoto(activePhotoIdx + 1));
 
 // ── Data fetching ─────────────────────────────────────────────────────────────
 
@@ -860,31 +1097,7 @@ async function fetchMask() {
   return loadImg(URL.createObjectURL(await resp.blob()));
 }
 
-async function load() {
-  const d = await fetch('/current').then(r => r.json());
-  if (d.done) {
-    canvas.style.display = 'none';
-    document.getElementById('btns').style.display        = 'none';
-    document.getElementById('grade-panel').style.display = 'none';
-    document.getElementById('done').style.display        = 'block';
-    document.getElementById('done-msg').textContent      = d.message;
-    document.getElementById('info').textContent          = '';
-    return;
-  }
-
-  document.getElementById('grade-panel').style.display = 'block';
-  document.getElementById('info').textContent =
-    d.reviewed + ' / ' + d.total + ' reviewed  |  ' + d.remaining + ' remaining';
-  document.getElementById('fname').textContent = d.filename;
-
-  // Reset mode, filter, and grading form for each new image
-  editMode      = 'add';
-  currentFilter = 'original';
-  updateModeUI();
-  updateMaskUI();
-  updateFilterUI();
-  resetForm();
-
+async function loadPhotoAssets() {
   const t = Date.now();
   const [imgOrig, imgSharp, imgGray, imgSat, msk] = await Promise.all([
     loadImg('/image_variant?f=original&t='        + t),
@@ -898,9 +1111,52 @@ async function load() {
   maskImg       = msk;
   canvas.width  = imgOrig.naturalWidth;
   canvas.height = imgOrig.naturalHeight;
+
+  // Match the old 700 x 700 maximum display size at 100% zoom.
+  const fitScale = Math.min(1, 700 / imgOrig.naturalWidth, 700 / imgOrig.naturalHeight);
+  baseDisplayWidth  = Math.round(imgOrig.naturalWidth  * fitScale);
+  baseDisplayHeight = Math.round(imgOrig.naturalHeight * fitScale);
+  viewport.style.width  = baseDisplayWidth + 'px';
+  viewport.style.height = baseDisplayHeight + 'px';
   canvas.style.display = 'block';
+  resetZoom();
   redraw();
 }
+
+async function load() {
+  const d = await fetch('/current').then(r => r.json());
+  if (d.done) {
+    canvas.style.display = 'none';
+    viewport.style.display = 'none';
+    document.getElementById('carousel-wrap').style.display = 'none';
+    document.getElementById('btns').style.display        = 'none';
+    document.getElementById('grade-panel').style.display = 'none';
+    document.getElementById('done').style.display        = 'block';
+    document.getElementById('done-msg').textContent      = d.message;
+    document.getElementById('info').textContent          = '';
+    return;
+  }
+
+  viewport.style.display = 'block';
+  document.getElementById('carousel-wrap').style.display = 'block';
+  document.getElementById('grade-panel').style.display = 'block';
+  document.getElementById('info').textContent =
+    d.reviewed + ' / ' + d.total + ' eyes reviewed  |  ' + d.remaining + ' remaining  |  ' +
+    d.images.length + ' photos in this eye';
+  document.getElementById('fname').textContent = d.filename;
+
+  // Reset mode, filter, and grading form once per new eye.
+  editMode      = 'add';
+  currentFilter = 'original';
+  updateModeUI();
+  updateMaskUI();
+  updateFilterUI();
+  resetForm();
+
+  renderCarousel(d.images, d.photo_index);
+  await loadPhotoAssets();
+}
+
 
 async function applyEdit(body) {
   if (pending) return;
@@ -976,6 +1232,7 @@ canvas.addEventListener('mousedown', e => {
   const pos = clientToImage(e);
   if (editMode === 'add') {
     dragStart = pos;
+    addDragClientStart = { clientX: e.clientX, clientY: e.clientY };
   } else {
     deleteBoxAnchor = { clientX: e.clientX, clientY: e.clientY, imgPos: pos };
   }
@@ -1006,8 +1263,18 @@ canvas.addEventListener('mouseup', e => {
     const r   = Math.round(Math.hypot(pos.x - dragStart.x, pos.y - dragStart.y));
     const cx  = dragStart.x;
     const cy  = dragStart.y;
+    const clientDistance = addDragClientStart
+      ? Math.hypot(e.clientX - addDragClientStart.clientX, e.clientY - addDragClientStart.clientY)
+      : 0;
     dragStart = null;
-    if (r > 0) {
+    addDragClientStart = null;
+
+    if (clientDistance <= DRAG_THRESHOLD) {
+      // A click zooms 100% -> 150% -> 200% -> 100%.
+      cycleZoom(e.clientX, e.clientY);
+      redraw();
+    } else if (r > 0) {
+      // A drag still draws a follicle circle at any zoom level.
       applyEdit({ action: 'add', x: cx, y: cy, r });
     } else {
       redraw();
@@ -1032,8 +1299,12 @@ canvas.addEventListener('mouseup', e => {
 });
 
 canvas.addEventListener('mouseleave', () => {
-  if (dragStart)       { dragStart = null;       redraw(); }
-  if (deleteBoxAnchor) { deleteBoxAnchor = null;  redraw(); }
+  if (dragStart) {
+    dragStart = null;
+    addDragClientStart = null;
+    redraw();
+  }
+  if (deleteBoxAnchor) { deleteBoxAnchor = null; redraw(); }
 });
 
 // ── Keyboard events ───────────────────────────────────────────────────────────
@@ -1060,6 +1331,8 @@ document.addEventListener('keydown', e => {
     case '2': setFilter('sharpen');          break;
     case '3': setFilter('grayscale_green');  break;
     case '4': setFilter('sat_heatmap');      break;
+    case '[': selectPhoto(activePhotoIdx - 1);  break;
+    case ']': selectPhoto(activePhotoIdx + 1);  break;
   }
 });
 </script>
@@ -1139,19 +1412,27 @@ def load_txt():
     images = load_images_from_txt(txt_path)
     if not images:
         return jsonify({"error": "No valid image paths found in that file."}), 400
+    return initialize_eye_queue(images, os.path.dirname(txt_path))
 
-    seen  = load_seen()
-    queue = [p for p in images if p not in seen]
+
+def initialize_eye_queue(images, source_folder):
+    groups = group_images_by_eye(images)
+    reviewed = load_reviewed_eye_keys()
+    queue = [g for g in groups if g["review_key"] not in reviewed]
 
     STATE.update({
-        "ready":         True,
-        "image_folder":  os.path.dirname(txt_path),
-        "queue":         queue,
-        "total":         len(images),
-        "seen_count":    len(images) - len(queue),
-        "idx":           0,
-        "current_mask":  None,
-        "current_image": None,
+        "ready":            True,
+        "image_folder":     source_folder,
+        "queue":            queue,
+        "total":            len(groups),
+        "total_images":     len(images),
+        "seen_count":       len(groups) - len(queue),
+        "idx":              0,
+        "photo_idx":        0,
+        "current_masks":    {},
+        "current_mask":     None,
+        "current_image":    None,
+        "current_variants": None,
     })
 
     if queue:
@@ -1163,15 +1444,16 @@ def load_txt():
             STATE["ready"] = False
             return jsonify({
                 "error": (
-                    "Could not load/process the first image: "
-                    f"{os.path.basename(queue[0])}: {type(exc).__name__}: {exc}"
+                    "Could not load/process the first eye: "
+                    f"{queue[0]['eye_id']}: {type(exc).__name__}: {exc}"
                 )
             }), 500
 
     return jsonify({
-        "total":     len(images),
-        "seen":      len(images) - len(queue),
-        "remaining": len(queue),
+        "total":        len(groups),
+        "total_images": len(images),
+        "seen":         len(groups) - len(queue),
+        "remaining":    len(queue),
     })
 
 
@@ -1184,40 +1466,7 @@ def load_folder():
     images = load_images_from_folder(folder)
     if not images:
         return jsonify({"error": "No images found in that folder."}), 400
-
-    seen  = load_seen()
-    queue = [p for p in images if p not in seen]
-
-    STATE.update({
-        "ready":         True,
-        "image_folder":  folder,
-        "queue":         queue,
-        "total":         len(images),
-        "seen_count":    len(images) - len(queue),
-        "idx":           0,
-        "current_mask":  None,
-        "current_image": None,
-    })
-
-    if queue:
-        try:
-            load_current(STATE)
-        except Exception as exc:
-            import traceback
-            traceback.print_exc()
-            STATE["ready"] = False
-            return jsonify({
-                "error": (
-                    "Could not load/process the first image: "
-                    f"{os.path.basename(queue[0])}: {type(exc).__name__}: {exc}"
-                )
-            }), 500
-
-    return jsonify({
-        "total":     len(images),
-        "seen":      len(images) - len(queue),
-        "remaining": len(queue),
-    })
+    return initialize_eye_queue(images, folder)
 
 
 @app.route("/current")
@@ -1228,15 +1477,21 @@ def current():
     idx   = s["idx"]
     queue = s["queue"]
     if idx >= len(queue):
-        return jsonify({"done": True, "message": f"All {s['total']} images reviewed!"})
-    img_path = queue[idx]
+        return jsonify({"done": True, "message": f"All {s['total']} eyes reviewed!"})
+
+    group = queue[idx]
+    pidx = s.get("photo_idx", 0)
+    img_path = group["images"][pidx]
     return jsonify({
-        "done":       False,
-        "filename":   os.path.basename(img_path),
-        "image_path": img_path,
-        "reviewed":   s["seen_count"] + idx,
-        "remaining":  len(queue) - idx,
-        "total":      s["total"],
+        "done":        False,
+        "eye_id":      group["eye_id"],
+        "side":        group["side"],
+        "filename":    os.path.basename(img_path),
+        "photo_index": pidx,
+        "images":      [{"index": i, "filename": os.path.basename(p)} for i, p in enumerate(group["images"])],
+        "reviewed":    s["seen_count"] + idx,
+        "remaining":   len(queue) - idx,
+        "total":       s["total"],
     })
 
 
@@ -1254,6 +1509,45 @@ def ref_img(name):
     if not path or not os.path.isfile(path):
         return "not found", 404
     return send_file(path)
+
+
+@app.route("/thumbnail")
+def thumbnail():
+    s = STATE
+    if not s.get("ready") or s["idx"] >= len(s["queue"]):
+        return "not found", 404
+    try:
+        i = int(request.args.get("i", "0"))
+    except ValueError:
+        return "bad index", 400
+    group = s["queue"][s["idx"]]
+    if i < 0 or i >= len(group["images"]):
+        return "bad index", 400
+    with Image.open(group["images"][i]) as im:
+        im = ImageOps.exif_transpose(im).convert("RGB")
+        im.thumbnail((220, 160))
+        buf = io.BytesIO()
+        im.save(buf, format="JPEG", quality=82)
+        buf.seek(0)
+    return send_file(buf, mimetype="image/jpeg")
+
+
+@app.route("/select_photo", methods=["POST"])
+def select_photo():
+    s = STATE
+    if not s.get("ready") or s["idx"] >= len(s["queue"]):
+        return jsonify({"error": "No active eye."}), 400
+    try:
+        i = int(request.get_json().get("index", 0))
+        group = s["queue"][s["idx"]]
+        if i < 0 or i >= len(group["images"]):
+            return jsonify({"error": "Photo index out of range."}), 400
+        load_current_photo(s, i)
+        return jsonify({"status": "ok", "index": i, "filename": os.path.basename(s["current_image"])})
+    except Exception as exc:
+        import traceback
+        traceback.print_exc()
+        return jsonify({"error": f"Could not load photo: {type(exc).__name__}: {exc}"}), 500
 
 
 @app.route("/image_variant")
@@ -1310,6 +1604,8 @@ def mask_edit():
         cv.circle(mask, (cx, cy), r, 1, -1)
 
     s["current_mask"] = mask
+    if s.get("current_image"):
+        s["current_masks"][s["current_image"]] = mask
     return send_file(mask_to_rgba_png_bytes(mask), mimetype="image/png")
 
 
@@ -1323,34 +1619,47 @@ def decide():
     if idx >= len(queue):
         return jsonify({"status": "done"})
 
-    img_path   = queue[idx]
-    image_name = os.path.basename(img_path)
+    group = queue[idx]
+    image_paths = list(group["images"])
+    mask_paths = []
 
     if action == "keep":
-        img_out = os.path.join(IMAGES_OUT_DIR, image_name)
-        shutil.copy2(img_path, img_out)
+        for img_path in image_paths:
+            image_name = os.path.basename(img_path)
+            img_out = os.path.join(IMAGES_OUT_DIR, image_name)
+            shutil.copy2(img_path, img_out)
 
-        mask      = s.get("current_mask")
-        mask_name = os.path.splitext(image_name)[0] + ".png"
-        mask_out  = os.path.join(MASKS_OUT_DIR, mask_name)
-        if mask is not None:
+            mask = s.get("current_masks", {}).get(img_path)
+            if mask is None:
+                mask = blank_mask_for_image(img_path)
+            mask_name = os.path.splitext(image_name)[0] + ".png"
+            mask_out = os.path.join(MASKS_OUT_DIR, mask_name)
             Image.fromarray((mask * 255).astype(np.uint8), mode="L").save(mask_out)
-        else:
-            Image.new("L", (1, 1), 0).save(mask_out)   # should never happen
+            mask_paths.append(mask_out)
+            append_row(KEEP_CSV, img_path, mask_out)
 
-        append_row(KEEP_CSV, img_path, mask_out)
-        append_grades_row(
-            image_name    = image_name,
-            image_path    = img_path,
-            mask_path     = mask_out,
-            tf            = data.get("tf", False),
-            confidence    = data.get("confidence", 0),
-            notes         = data.get("notes", ""),
-            ti            = data.get("ti", False),
-            ti_confidence = data.get("ti_confidence", None),
+        append_eye_grades_row(
+            eye_id         = group["eye_id"],
+            side           = group["side"],
+            decision       = "keep",
+            image_paths    = image_paths,
+            mask_paths     = mask_paths,
+            tf             = data.get("tf", False),
+            confidence     = data.get("confidence", 0),
+            notes          = data.get("notes", ""),
+            ti             = data.get("ti", False),
+            ti_confidence  = data.get("ti_confidence", None),
         )
     else:
-        append_row(DISCARD_CSV, img_path, "")
+        for img_path in image_paths:
+            append_row(DISCARD_CSV, img_path, "")
+        append_eye_grades_row(
+            eye_id      = group["eye_id"],
+            side        = group["side"],
+            decision    = "discard",
+            image_paths = image_paths,
+            mask_paths  = [],
+        )
 
     s["idx"] += 1
     if s["idx"] < len(queue):
