@@ -44,6 +44,18 @@ EYE_GRADES_HEADER = [
 ]
 SCRIPT_DIR = os.path.dirname(os.path.abspath(__file__))
 
+# Optional Tana2 mapping: photo filename -> participant ID
+TANA2_CSV = os.path.join(SCRIPT_DIR, "tana2_unif.csv")
+TANA2_PHOTO_TO_PARTICIPANT = {}
+
+if os.path.isfile(TANA2_CSV):
+    with open(TANA2_CSV, newline="") as f:
+        for row in csv.DictReader(f):
+            filename = row.get("filename", "").strip().lower()
+            participant_id = row.get("participantid", "").strip()
+            if filename and participant_id:
+                TANA2_PHOTO_TO_PARTICIPANT[filename] = participant_id
+
 def find_reference_image(stem):
     """Find a reference image beside the script or in the launch directory.
 
@@ -302,26 +314,41 @@ def infer_eye_identity(img_path):
 
 
 def group_images_by_eye(images):
-    groups = []
-    index = {}
-    for path in images:
-        eye_id, side = infer_eye_identity(path)
-        # Keep directory in the internal key so identical names in different
-        # folders do not get merged when loading a .txt list.
-        internal_key = (os.path.normcase(os.path.abspath(os.path.dirname(path))), eye_id, side)
-        if internal_key not in index:
-            index[internal_key] = len(groups)
-            groups.append({
-                "eye_id": eye_id,
-                "side": side,
-                "review_key": (eye_id, side),
-                "images": [],
-            })
-        groups[index[internal_key]]["images"].append(path)
-    for g in groups:
-        g["images"].sort(key=lambda p: natural_key(os.path.basename(p)))
-    return groups
+  groups = []
+  index = {}
 
+  for path in images:
+    basename = os.path.basename(path).lower()
+
+    if basename in TANA2_PHOTO_TO_PARTICIPANT:
+      eye_id = TANA2_PHOTO_TO_PARTICIPANT[basename]
+      side = ""
+    else:
+      eye_id, side = infer_eye_identity(path)
+
+    # Keep directory in the internal key so identical names in different
+    # folders do not get merged when loading a .txt list.
+    internal_key = (
+      os.path.normcase(os.path.abspath(os.path.dirname(path))),
+      eye_id,
+      side,
+    )
+
+    if internal_key not in index:
+      index[internal_key] = len(groups)
+      groups.append({
+        "eye_id": eye_id,
+        "side": side,
+        "review_key": (eye_id, side),
+        "images": [],
+      })
+
+    groups[index[internal_key]]["images"].append(path)
+
+  for g in groups:
+    g["images"].sort(key=lambda p: natural_key(os.path.basename(p)))
+
+  return groups
 
 def blank_mask_for_image(img_path):
     with Image.open(img_path) as im:
