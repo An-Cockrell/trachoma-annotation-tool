@@ -4,8 +4,8 @@ Annotation tool for drawing follicle masks from scratch.
 
 Run from any directory. Open http://localhost:8080
 
-Creates ./annotations/images/, ./annotations/masks/, keep.csv, discard.csv,
-and grades.csv in the current working directory on startup.
+Creates ./annotations/images/, ./annotations/masks/, and grader-specific CSV files
+in the current working directory on startup.
 
 Controls:
   v         — view mode (default): click to zoom, drag to pan/re-center
@@ -37,9 +37,9 @@ KEEP_CSV        = "keep.csv"
 DISCARD_CSV     = "discard.csv"
 GRADES_CSV      = "grades.csv"            # legacy photo-level file; no longer written
 EYE_GRADES_CSV  = "eye_grades.csv"        # one row per eye review
-CSV_HEADER      = ["image_path", "mask_path"]
+CSV_HEADER      = ["grader", "image_path", "mask_path"]
 EYE_GRADES_HEADER = [
-    "eye_id", "side", "decision", "image_count", "image_paths", "mask_paths",
+    "grader", "eye_id", "side", "decision", "image_count", "image_paths", "mask_paths",
     "tf", "confidence", "notes", "ti", "ti_confidence"
 ]
 SCRIPT_DIR = os.path.dirname(os.path.abspath(__file__))
@@ -77,7 +77,42 @@ REF_IMAGES = {
 }
 
 app   = Flask(__name__)
-STATE = {"ready": False}
+STATE = {"ready": False, "grader": ""}
+
+def sanitize_grader_initials(initials):
+    initials = re.sub(r"[^A-Za-z0-9]+", "", (initials or "").strip().upper())
+    return initials[:12]
+
+
+def current_grader():
+    return sanitize_grader_initials(STATE.get("grader", ""))
+
+
+def grader_filename(base_name, grader=None):
+    grader = sanitize_grader_initials(current_grader() if grader is None else grader)
+    if not grader:
+        return base_name
+    stem, ext = os.path.splitext(base_name)
+    return f"{stem}_{grader}{ext}"
+
+
+def keep_csv_name():
+    return grader_filename(KEEP_CSV)
+
+
+def discard_csv_name():
+    return grader_filename(DISCARD_CSV)
+
+
+def eye_grades_csv_name():
+    return grader_filename(EYE_GRADES_CSV)
+
+
+def mask_output_name(image_name, grader=None):
+    grader = sanitize_grader_initials(current_grader() if grader is None else grader)
+    stem = os.path.splitext(image_name)[0]
+    return f"{stem}_{grader}.png" if grader else f"{stem}.png"
+
 
 # ---------------------------
 # Image filter constants
@@ -176,7 +211,7 @@ def ensure_output_dirs():
 
 def load_seen():
     seen = set()
-    for fname in (KEEP_CSV, DISCARD_CSV):
+    for fname in (keep_csv_name(), discard_csv_name()):
         fpath = os.path.join(ANNOTATIONS_DIR, fname)
         if os.path.exists(fpath):
             with open(fpath, newline="") as f:
@@ -186,25 +221,28 @@ def load_seen():
 
 
 def append_row(csv_name, image_path, mask_path):
+    grader = current_grader()
     fpath    = os.path.join(ANNOTATIONS_DIR, csv_name)
     new_file = not os.path.exists(fpath)
     with open(fpath, "a", newline="") as f:
         w = csv.DictWriter(f, fieldnames=CSV_HEADER)
         if new_file:
             w.writeheader()
-        w.writerow({"image_path": image_path, "mask_path": mask_path or ""})
+        w.writerow({"grader": grader, "image_path": image_path, "mask_path": mask_path or ""})
 
 
 def append_eye_grades_row(eye_id, side, decision, image_paths, mask_paths,
                           tf=None, confidence=None, notes="", ti=None, ti_confidence=None):
     """Append one grading/decision row for an entire eye."""
-    fpath    = os.path.join(ANNOTATIONS_DIR, EYE_GRADES_CSV)
+    grader   = current_grader()
+    fpath    = os.path.join(ANNOTATIONS_DIR, eye_grades_csv_name())
     new_file = not os.path.exists(fpath)
     with open(fpath, "a", newline="") as f:
         w = csv.DictWriter(f, fieldnames=EYE_GRADES_HEADER)
         if new_file:
             w.writeheader()
         w.writerow({
+            "grader":         grader,
             "eye_id":         eye_id,
             "side":           side or "",
             "decision":       decision,
@@ -222,7 +260,7 @@ def append_eye_grades_row(eye_id, side, decision, image_paths, mask_paths,
 def load_reviewed_eye_keys():
     """Return internal eye keys already reviewed by this eye-level version."""
     reviewed = set()
-    fpath = os.path.join(ANNOTATIONS_DIR, EYE_GRADES_CSV)
+    fpath = os.path.join(ANNOTATIONS_DIR, eye_grades_csv_name())
     if os.path.exists(fpath):
         with open(fpath, newline="") as f:
             for row in csv.DictReader(f):
@@ -561,6 +599,20 @@ HTML = """\
   #confirm-back  { background: #444; color: #ccc; }
   #confirm-ok    { color: #fff; }
 
+  /* ── Grader modal ── */
+  #grader-modal { position: fixed; inset: 0; background: rgba(0,0,0,0.72);
+                  display: flex; align-items: center; justify-content: center; z-index: 200; }
+  #grader-box { background: #252525; border: 1px solid #555; border-radius: 10px;
+                padding: 28px 30px; width: min(92vw, 430px); text-align: center; }
+  #grader-title { font-size: 1.25em; color: #eee; margin-bottom: 8px; }
+  #grader-sub { font-size: .85em; color: #888; margin-bottom: 16px; line-height: 1.4; }
+  #grader-input { width: 100%; padding: 10px 12px; background: #1a1a1a; color: #eee;
+                  border: 1px solid #444; border-radius: 6px; font-size: 1.05em;
+                  text-align: center; text-transform: uppercase; letter-spacing: 1px; }
+  #grader-input:focus { outline: none; border-color: #666; }
+  #grader-error { color: #f44336; min-height: 1.2em; font-size: .85em; margin: 10px 0 14px; }
+  #grader-display { color: #777; margin: 2px 0 12px; font-size: .82em; }
+
   /* ── Shared buttons ── */
   button { padding: 10px 36px; font-size: 1em; font-weight: bold;
            border: none; border-radius: 6px; cursor: pointer; }
@@ -575,10 +627,22 @@ HTML = """\
 </head>
 <body>
 
+<!-- ════════════════ GRADER MODAL ════════════════ -->
+<div id="grader-modal">
+  <div id="grader-box">
+    <div id="grader-title">Enter grader initials</div>
+    <div id="grader-sub">These initials will be appended to this session's CSV filenames and saved mask filenames.</div>
+    <input id="grader-input" type="text" maxlength="12" autocomplete="off" spellcheck="false" placeholder="e.g. CB">
+    <div id="grader-error"></div>
+    <button class="btn-blue" onclick="submitGrader()">Continue</button>
+  </div>
+</div>
+
 <!-- ════════════════ LOADER ════════════════ -->
 <div id="loader">
   <h2>Annotation Tool</h2>
   <p>Select a folder of images to begin annotating follicles.</p>
+  <div id="grader-display">Grader: not set</div>
 
   <div id="folder-path">No folder selected</div>
   <div id="load-error"></div>
@@ -609,6 +673,7 @@ HTML = """\
     <span>Mask: <span id="mask-badge" class="badge badge-on">ON</span></span>
     <span>Filter: <span id="filter-badge" class="badge badge-off">ORIGINAL</span></span>
     <span>Zoom: <span id="zoom-badge" class="badge badge-off">100%</span></span>
+    <span>Grader: <span id="grader-badge" class="badge badge-off">--</span></span>
   </div>
 
   <!-- Main row: ref panel | canvas | grade panel -->
@@ -753,6 +818,50 @@ let currentFilter  = 'original';
 let filterVariants = {};
 let eyeImages      = [];
 let activePhotoIdx = 0;
+let currentGrader  = "";
+
+function setGraderUI(grader) {
+  currentGrader = grader || '';
+  document.getElementById('grader-display').textContent = 'Grader: ' + (currentGrader || 'not set');
+  document.getElementById('grader-badge').textContent = currentGrader || '--';
+  document.getElementById('grader-badge').className = currentGrader ? 'badge badge-on' : 'badge badge-off';
+}
+
+async function submitGrader() {
+  const input = document.getElementById('grader-input');
+  const errorEl = document.getElementById('grader-error');
+  errorEl.textContent = '';
+
+  try {
+    const response = await fetch('/set_grader', {
+      method: 'POST',
+      headers: { 'Content-Type': 'application/json' },
+      body: JSON.stringify({ grader: input.value }),
+    });
+    const res = await response.json();
+    if (!response.ok || res.error) {
+      errorEl.textContent = res.error || 'Could not save grader initials.';
+      return;
+    }
+    setGraderUI(res.grader);
+    input.value = res.grader;
+    document.getElementById('grader-modal').style.display = 'none';
+  } catch (err) {
+    console.error(err);
+    errorEl.textContent = 'Could not communicate with the Python server.';
+  }
+}
+
+document.addEventListener('DOMContentLoaded', () => {
+  const input = document.getElementById('grader-input');
+  input.addEventListener('keydown', e => {
+    if (e.key === 'Enter') {
+      e.preventDefault();
+      submitGrader();
+    }
+  });
+  setTimeout(() => input.focus(), 0);
+});
 
 // ── Form validation ───────────────────────────────────────────────────────────
 
@@ -1191,6 +1300,7 @@ async function load() {
   document.getElementById('info').textContent =
     d.reviewed + ' / ' + d.total + ' eyes reviewed  |  ' + d.remaining + ' remaining  |  ' +
     d.images.length + ' photos in this eye';
+  if (d.grader) setGraderUI(d.grader);
   document.getElementById('fname').textContent = d.filename;
 
   // Reset mode, filter, and grading form once per new eye.
@@ -1480,8 +1590,25 @@ def browse_file():
         return jsonify({"path": "", "error": str(exc)})
 
 
+@app.route("/set_grader", methods=["POST"])
+def set_grader():
+    data = request.get_json(silent=True) or {}
+    grader = sanitize_grader_initials(data.get("grader", ""))
+    if not grader:
+        return jsonify({"error": "Please enter grader initials (letters and/or numbers)."}), 400
+    STATE["grader"] = grader
+    return jsonify({
+        "grader": grader,
+        "keep_csv": keep_csv_name(),
+        "discard_csv": discard_csv_name(),
+        "eye_grades_csv": eye_grades_csv_name(),
+    })
+
+
 @app.route("/load_txt", methods=["POST"])
 def load_txt():
+    if not current_grader():
+        return jsonify({"error": "Please enter grader initials first."}), 400
     txt_path = request.get_json().get("path", "").strip()
     if not os.path.isfile(txt_path):
         return jsonify({"error": f"File not found: {txt_path}"}), 400
@@ -1538,6 +1665,8 @@ def initialize_eye_queue(images, source_folder):
 
 @app.route("/load_folder", methods=["POST"])
 def load_folder():
+    if not current_grader():
+        return jsonify({"error": "Please enter grader initials first."}), 400
     folder = request.get_json().get("folder", "").strip()
     if not os.path.isdir(folder):
         return jsonify({"error": f"Not a valid directory: {folder}"}), 400
@@ -1571,6 +1700,7 @@ def current():
         "reviewed":    s["seen_count"] + idx,
         "remaining":   len(queue) - idx,
         "total":       s["total"],
+        "grader":      current_grader(),
     })
 
 
@@ -1702,6 +1832,7 @@ def decide():
     group = queue[idx]
     image_paths = list(group["images"])
     mask_paths = []
+    grader = current_grader()
 
     if action == "keep":
         for img_path in image_paths:
@@ -1712,11 +1843,11 @@ def decide():
             mask = s.get("current_masks", {}).get(img_path)
             if mask is None:
                 mask = blank_mask_for_image(img_path)
-            mask_name = os.path.splitext(image_name)[0] + ".png"
+            mask_name = mask_output_name(image_name, grader)
             mask_out = os.path.join(MASKS_OUT_DIR, mask_name)
             Image.fromarray((mask * 255).astype(np.uint8), mode="L").save(mask_out)
             mask_paths.append(mask_out)
-            append_row(KEEP_CSV, img_path, mask_out)
+            append_row(keep_csv_name(), img_path, mask_out)
 
         append_eye_grades_row(
             eye_id         = group["eye_id"],
@@ -1732,7 +1863,7 @@ def decide():
         )
     else:
         for img_path in image_paths:
-            append_row(DISCARD_CSV, img_path, "")
+            append_row(discard_csv_name(), img_path, "")
         append_eye_grades_row(
             eye_id      = group["eye_id"],
             side        = group["side"],
