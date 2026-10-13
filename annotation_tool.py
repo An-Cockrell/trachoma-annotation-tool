@@ -1,1889 +1,3945 @@
 #!/usr/bin/env python3
+
 """
+
 Annotation tool for drawing follicle masks from scratch.
+
+
 
 Run from any directory. Open http://localhost:8080
 
+
+
 Creates ./annotations/images/, ./annotations/masks/, and grader-specific CSV files
+
 in the current working directory on startup.
 
+
+
 Controls:
+
   v         — view mode (default): click to zoom, drag to pan/re-center
+
   a         — add mode: click+drag to draw a follicle circle
+
   e         — erase mode: click a blob to erase it; drag a box to erase all inside
+
   g         — toggle mask overlay on/off
+
   k         — keep  (saves image + drawn mask + grading form to annotations/)
+
   d         — discard
+
 """
 
+
+
 import os
+
 import io
+
 import csv
+
 import shutil
+
 import threading
+
 import re
+
 import webbrowser
 
+
+
 import cv2 as cv
+
 import numpy as np
+
 from PIL import Image, ImageOps
+
 from flask import Flask, jsonify, request, send_file
 
+
+
 CWD             = os.getcwd()
+
 ANNOTATIONS_DIR = os.path.join(CWD, "annotations")
+
 IMAGES_OUT_DIR  = os.path.join(ANNOTATIONS_DIR, "images")
+
 MASKS_OUT_DIR   = os.path.join(ANNOTATIONS_DIR, "masks")
+
 KEEP_CSV        = "keep.csv"
+
 DISCARD_CSV     = "discard.csv"
+
 GRADES_CSV      = "grades.csv"            # legacy photo-level file; no longer written
+
 EYE_GRADES_CSV  = "eye_grades.csv"        # one row per eye review
+
 CSV_HEADER      = ["grader", "image_path", "mask_path"]
+
 EYE_GRADES_HEADER = [
+
     "grader", "eye_id", "side", "decision", "image_count", "image_paths", "mask_paths",
+
     "tf", "confidence", "notes", "ti", "ti_confidence"
+
 ]
+
 SCRIPT_DIR = os.path.dirname(os.path.abspath(__file__))
 
+
+
 def find_reference_image(stem):
+
     """Find a reference image beside the script or in the launch directory.
 
+
+
     Matching is case-insensitive and accepts common JPEG/PNG extensions so the
+
     exemplars still load when the script is launched from a different folder.
+
     """
+
     search_dirs = []
+
     for directory in (SCRIPT_DIR, CWD):
+
         if directory not in search_dirs:
+
             search_dirs.append(directory)
 
+
+
     allowed_exts = {".jpg", ".jpeg", ".png"}
+
     stem_lower = stem.lower()
 
+
+
     for directory in search_dirs:
+
         try:
+
             for fname in os.listdir(directory):
+
                 base, ext = os.path.splitext(fname)
+
                 if base.lower() == stem_lower and ext.lower() in allowed_exts:
+
                     candidate = os.path.join(directory, fname)
+
                     if os.path.isfile(candidate):
+
                         return candidate
+
         except OSError:
+
             pass
+
+
 
     return None
 
+
+
 REF_IMAGES = {
+
     "sticker-22": find_reference_image("sticker-22"),
+
     "21":         find_reference_image("21"),
+
 }
 
+
+
 app   = Flask(__name__)
+
 STATE = {"ready": False, "grader": ""}
 
+
+
 def sanitize_grader_initials(initials):
+
     initials = re.sub(r"[^A-Za-z0-9]+", "", (initials or "").strip().upper())
+
     return initials[:12]
 
 
+
+
+
 def current_grader():
+
     return sanitize_grader_initials(STATE.get("grader", ""))
 
 
+
+
+
 def grader_filename(base_name, grader=None):
+
     grader = sanitize_grader_initials(current_grader() if grader is None else grader)
+
     if not grader:
+
         return base_name
+
     stem, ext = os.path.splitext(base_name)
+
     return f"{stem}_{grader}{ext}"
 
 
+
+
+
 def keep_csv_name():
+
     return grader_filename(KEEP_CSV)
 
 
+
+
+
 def discard_csv_name():
+
     return grader_filename(DISCARD_CSV)
 
 
+
+
+
 def eye_grades_csv_name():
+
     return grader_filename(EYE_GRADES_CSV)
 
 
+
+
+
 def mask_output_name(image_name, grader=None):
+
     grader = sanitize_grader_initials(current_grader() if grader is None else grader)
+
     stem = os.path.splitext(image_name)[0]
+
     return f"{stem}_{grader}.png" if grader else f"{stem}.png"
 
 
+
+
+
 # ---------------------------
+
 # Image filter constants
+
 # ---------------------------
+
 CLAHE_BLOCK    = 319    # CLAHE tile size in pixels
+
 CLAHE_SLOPE    = 2.0    # CLAHE clip limit
+
 MIN_LEVEL      = 0      # levels input min (0–255)
+
 MAX_LEVEL      = 255    # levels input max (0–255)
+
 UNSHARP_RADIUS = 1.0    # unsharp mask gaussian radius
+
 UNSHARP_AMOUNT = 0.35   # unsharp mask blend amount
 
 
+
+
+
 # ---------------------------
+
 # Image processing filters
+
 # ---------------------------
+
 def apply_levels_u8(img_u8: np.ndarray, in_min: int, in_max: int) -> np.ndarray:
+
     img = img_u8.astype(np.float32)
+
     img = (img - in_min) * (255.0 / max(1.0, (in_max - in_min)))
+
     img = np.clip(img, 0, 255).astype(np.uint8)
+
     return img
 
 
+
+
+
 def unsharp_mask_filter(img_u8: np.ndarray, radius: float = 1.0, amount: float = 0.35) -> np.ndarray:
+
     blur  = cv.GaussianBlur(img_u8, ksize=(0, 0), sigmaX=radius, sigmaY=radius)
+
     sharp = cv.addWeighted(img_u8, 1.0 + amount, blur, -amount, 0)
+
     return sharp
 
 
+
+
+
 def clahe_lab(img_rgb_u8: np.ndarray, tile_size_px: int = 319, clip_limit: float = 2.0) -> np.ndarray:
+
     h, w    = img_rgb_u8.shape[:2]
+
     tiles_x = max(2, int(round(w / max(1, tile_size_px))))
+
     tiles_y = max(2, int(round(h / max(1, tile_size_px))))
+
     lab     = cv.cvtColor(img_rgb_u8, cv.COLOR_RGB2LAB)
+
     l, a, b = cv.split(lab)
+
     clahe   = cv.createCLAHE(clipLimit=float(clip_limit), tileGridSize=(tiles_x, tiles_y))
+
     l2      = clahe.apply(l)
+
     lab2    = cv.merge([l2, a, b])
+
     return cv.cvtColor(lab2, cv.COLOR_LAB2RGB)
 
 
+
+
+
 def sharpen_pipeline(img_rgb_u8: np.ndarray) -> np.ndarray:
+
     out   = clahe_lab(img_rgb_u8, tile_size_px=CLAHE_BLOCK, clip_limit=CLAHE_SLOPE)
+
     chans = cv.split(out)
+
     chans = [apply_levels_u8(c, MIN_LEVEL, MAX_LEVEL) for c in chans]
+
     out   = cv.merge(chans)
+
     return unsharp_mask_filter(out, radius=UNSHARP_RADIUS, amount=UNSHARP_AMOUNT)
 
 
+
+
+
 def grayscale_green_pipeline(img_rgb_u8: np.ndarray) -> np.ndarray:
+
     rgb = sharpen_pipeline(img_rgb_u8)
+
     return np.ascontiguousarray(rgb[:, :, 1])  # green channel
 
 
+
+
+
 def saturation_heatmap_pipeline(img_rgb_u8: np.ndarray) -> np.ndarray:
+
     hsv     = cv.cvtColor(img_rgb_u8, cv.COLOR_RGB2HSV)
+
     s_inv   = 255 - hsv[:, :, 1]                          # invert: low-sat (white) → bright
+
     heatmap = cv.applyColorMap(s_inv, cv.COLORMAP_HOT)    # BGR heatmap
+
     return cv.cvtColor(heatmap, cv.COLOR_BGR2RGB)
 
 
+
+
+
 def rgb_to_jpeg_bytes(rgb_u8: np.ndarray) -> bytes:
+
     bgr = cv.cvtColor(rgb_u8, cv.COLOR_RGB2BGR)
+
     _, buf = cv.imencode('.jpg', bgr, [cv.IMWRITE_JPEG_QUALITY, 92])
+
     return buf.tobytes()
+
+
+
 
 
 def gray_to_jpeg_bytes(gray_u8: np.ndarray) -> bytes:
+
     gray_u8 = np.ascontiguousarray(gray_u8)
+
     _, buf  = cv.imencode('.jpg', gray_u8, [cv.IMWRITE_JPEG_QUALITY, 92])
+
     return buf.tobytes()
 
 
+
+
+
 def compute_filter_variants(img_path: str) -> dict:
+
     with Image.open(img_path) as im:
+
         im     = ImageOps.exif_transpose(im)   # bake in EXIF rotation so canvas coords match
+
         img_np = np.array(im.convert('RGB'))
+
     sharp = sharpen_pipeline(img_np)
+
     gray  = grayscale_green_pipeline(img_np)
+
     sat   = saturation_heatmap_pipeline(img_np)
+
     return {
+
         "original":        rgb_to_jpeg_bytes(img_np),
+
         "sharpen":         rgb_to_jpeg_bytes(sharp),
+
         "grayscale_green": gray_to_jpeg_bytes(gray),
+
         "sat_heatmap":     rgb_to_jpeg_bytes(sat),
+
     }
+
+
+
 
 
 # ── Setup ──────────────────────────────────────────────────────────────────────
 
+
+
 def ensure_output_dirs():
+
     os.makedirs(IMAGES_OUT_DIR, exist_ok=True)
+
     os.makedirs(MASKS_OUT_DIR,  exist_ok=True)
+
+
+
 
 
 # ── CSV helpers ────────────────────────────────────────────────────────────────
 
+
+
 def load_seen():
+
     seen = set()
+
     for fname in (keep_csv_name(), discard_csv_name()):
+
         fpath = os.path.join(ANNOTATIONS_DIR, fname)
+
         if os.path.exists(fpath):
+
             with open(fpath, newline="") as f:
+
                 for row in csv.DictReader(f):
+
                     seen.add(row["image_path"])
+
     return seen
 
 
+
+
+
 def append_row(csv_name, image_path, mask_path):
+
     grader = current_grader()
+
     fpath    = os.path.join(ANNOTATIONS_DIR, csv_name)
+
     new_file = not os.path.exists(fpath)
+
     with open(fpath, "a", newline="") as f:
+
         w = csv.DictWriter(f, fieldnames=CSV_HEADER)
+
         if new_file:
+
             w.writeheader()
+
         w.writerow({"grader": grader, "image_path": image_path, "mask_path": mask_path or ""})
 
 
+
+
+
 def append_eye_grades_row(eye_id, side, decision, image_paths, mask_paths,
+
                           tf=None, confidence=None, notes="", ti=None, ti_confidence=None):
+
     """Append one grading/decision row for an entire eye."""
+
     grader   = current_grader()
+
     fpath    = os.path.join(ANNOTATIONS_DIR, eye_grades_csv_name())
+
     new_file = not os.path.exists(fpath)
+
     with open(fpath, "a", newline="") as f:
+
         w = csv.DictWriter(f, fieldnames=EYE_GRADES_HEADER)
+
         if new_file:
+
             w.writeheader()
+
         w.writerow({
+
             "grader":         grader,
+
             "eye_id":         eye_id,
+
             "side":           side or "",
+
             "decision":       decision,
+
             "image_count":    len(image_paths),
+
             "image_paths":    "|".join(image_paths),
+
             "mask_paths":     "|".join(mask_paths),
+
             "tf":             "" if tf is None else ("true" if tf else "false"),
+
             "confidence":     "" if confidence is None else str(confidence),
+
             "notes":          notes or "",
+
             "ti":             "" if ti is None else ("true" if ti else "false"),
+
             "ti_confidence":  "" if ti_confidence is None else str(ti_confidence),
+
         })
 
 
+
+
+
 def load_reviewed_eye_keys():
+
     """Return internal eye keys already reviewed by this eye-level version."""
+
     reviewed = set()
+
     fpath = os.path.join(ANNOTATIONS_DIR, eye_grades_csv_name())
+
     if os.path.exists(fpath):
+
         with open(fpath, newline="") as f:
+
             for row in csv.DictReader(f):
+
                 eye_id = (row.get("eye_id") or "").strip()
+
                 side   = (row.get("side") or "").strip().upper()
+
                 if eye_id:
+
                     reviewed.add((eye_id, side))
+
     return reviewed
+
+
+
 
 
 # ── Image helpers ──────────────────────────────────────────────────────────────
 
+
+
 def natural_key(text):
+
     return [int(p) if p.isdigit() else p.lower() for p in re.split(r"(\d+)", text)]
 
 
+
+
+
 def load_images_from_folder(image_folder):
+
     exts = {".jpg", ".jpeg", ".png", ".bmp", ".tiff", ".tif"}
+
     images = []
+
     for fname in sorted(os.listdir(image_folder), key=natural_key):
+
         if os.path.splitext(fname)[1].lower() not in exts:
+
             continue
+
         images.append(os.path.join(image_folder, fname))
+
     return images
+
+
+
 
 
 def load_images_from_txt(txt_path):
+
     exts = {".jpg", ".jpeg", ".png", ".bmp", ".tiff", ".tif"}
+
     images = []
+
     with open(txt_path) as f:
+
         for line in f:
+
             p = line.strip()
+
             if not p or p.startswith("#"):
+
                 continue
+
             if os.path.splitext(p)[1].lower() not in exts:
+
                 continue
+
             if os.path.isfile(p):
+
                 images.append(p)
+
     return images
 
 
-def infer_eye_identity(img_path):
+
+
+
+def load_images_from_csv(csv_path, image_folder):
+    """Select images using a two-column patient ID / filename CSV.
+
+    Both columns are required. Patient IDs are preserved as strings (including
+    leading zeroes). All listed photos for an ID form one grading group;
+    laterality is not inferred from filenames or saved for CSV selections.
+    Returns (images, missing, unique_requested, patient_ids_by_path).
     """
+    folder_images = load_images_from_folder(image_folder)
+    by_name = {}
+    by_stem = {}
+    for path in folder_images:
+        name = os.path.basename(path)
+        by_name.setdefault(name.casefold(), []).append(path)
+        by_stem.setdefault(os.path.splitext(name)[0].casefold(), []).append(path)
+
+    with open(csv_path, "r", newline="", encoding="utf-8-sig") as file:
+        sample = file.read(8192)
+        file.seek(0)
+        try:
+            dialect = csv.Sniffer().sniff(sample, delimiters=",;\t")
+        except csv.Error:
+            dialect = csv.excel
+        rows = [row for row in csv.reader(file, dialect)
+                if any(cell.strip() for cell in row)]
+
+    if not rows:
+        raise ValueError("The CSV is empty.")
+    header = [re.sub(r"[^a-z0-9]", "", col.strip().casefold()) for col in rows[0]]
+    id_columns = ("patientid", "subjectid", "participantid", "patient", "subject", "id")
+    file_columns = ("filename", "imagefilename", "imagefile", "imagepath",
+                    "filepath", "file", "image", "photo", "path")
+    id_idx = next((header.index(key) for key in id_columns if key in header), None)
+    file_idx = next((header.index(key) for key in file_columns if key in header), None)
+    if id_idx is None or file_idx is None or id_idx == file_idx:
+        raise ValueError("CSV must have headers for patient ID and filename "
+                         "(for example: patient_id,filename).")
+
+    images, missing, patient_ids = [], [], {}
+    requested = set()
+    for line_number, row in enumerate(rows[1:], start=2):
+        if len(row) <= max(id_idx, file_idx):
+            raise ValueError(f"Row {line_number} is missing a patient ID or filename.")
+        patient_id = row[id_idx].strip()
+        raw = row[file_idx].strip().strip('"').replace("\\", "/")
+        if not patient_id or not raw:
+            raise ValueError(f"Row {line_number} has an empty patient ID or filename.")
+        name = raw.rsplit("/", 1)[-1]
+        key = name.casefold()
+        if key in requested:
+            # Detect conflicting IDs, even for repeated filename entries.
+            matches = by_name.get(key, [])
+            if len(matches) == 1 and matches[0] in patient_ids and patient_ids[matches[0]] != patient_id:
+                raise ValueError(f"Filename {name} is assigned to different patient IDs.")
+            continue
+        requested.add(key)
+        candidates = by_name.get(key, [])
+        if not candidates and not os.path.splitext(name)[1]:
+            candidates = by_stem.get(key, [])
+        if len(candidates) > 1:
+            raise ValueError(f"Ambiguous filename in image folder: {name}")
+        if not candidates:
+            missing.append(name)
+            continue
+        path = candidates[0]
+        if path in patient_ids and patient_ids[path] != patient_id:
+            raise ValueError(f"Image {name} is assigned to different patient IDs.")
+        patient_ids[path] = patient_id
+        images.append(path)
+    return images, missing, len(requested), patient_ids
+
+
+def infer_eye_identity(img_path):
+
+    """
+
     Infer eye grouping from filename. Recognizes short and long side markers, e.g.:
+
       1234567890_R_1.jpg
+
       1234567890_R_2-a.jpg
+
       1234567890_RIGHT_1-c.jpg
+
       1234567890_L_1.jpg
+
       1234567890_LEFT_2.jpg
 
+
+
     R and RIGHT are normalized to side "R"; L and LEFT to "L".
+
     Anything after the image sequence number (for example "-c") is ignored
+
     for eye grouping. Thus ID_R_1 and ID_RIGHT_1-c belong to the same eye
+
     when their subject ID is the same.
 
+
+
     Returns (eye_id, side). If no recognizable eye-side marker is found, the
+
     image is intentionally treated as its own one-photo eye so unrelated files
+
     are never merged.
+
     """
+
     stem = os.path.splitext(os.path.basename(img_path))[0]
 
+
+
     # Match a side marker near the end of the filename, optionally followed by
+
     # a numeric image sequence and any suffix such as "-c" or "_alt".
+
     m = re.match(
+
         r"^(.*?)[_\-\s]+(RIGHT|LEFT|R|L)(?:[_\-\s]+(\d+)(?:[-_].*)?)?$",
+
         stem,
+
         flags=re.IGNORECASE,
+
     )
 
+
+
     if m:
+
         subject = m.group(1).rstrip("_- ")
+
         side_token = m.group(2).upper()
+
         side = "R" if side_token in {"R", "RIGHT"} else "L"
+
         return f"{subject}_{side}", side
+
+
 
     return stem, ""
 
 
-def group_images_by_eye(images):
+
+
+
+def group_images_by_eye(images, patient_ids=None):
+    patient_ids = patient_ids or {}
+
     groups = []
+
     index = {}
+
     for path in images:
-        eye_id, side = infer_eye_identity(path)
+
+        if path in patient_ids:
+            # CSV mode: one right eye per patient, identified ONLY by CSV ID.
+            # Ignore any apparent laterality or ID encoded in the filename.
+            eye_id = patient_ids[path]
+            side = ""
+        else:
+            # Existing folder/.txt workflows retain filename-based eye grouping.
+            eye_id, side = infer_eye_identity(path)
+
         # Keep directory in the internal key so identical names in different
+
         # folders do not get merged when loading a .txt list.
+
         internal_key = (os.path.normcase(os.path.abspath(os.path.dirname(path))), eye_id, side)
+
         if internal_key not in index:
+
             index[internal_key] = len(groups)
+
             groups.append({
+
                 "eye_id": eye_id,
+
                 "side": side,
+
                 "review_key": (eye_id, side),
+
                 "images": [],
+
             })
+
         groups[index[internal_key]]["images"].append(path)
+
     for g in groups:
+
         g["images"].sort(key=lambda p: natural_key(os.path.basename(p)))
+
     return groups
 
 
+
+
+
 def blank_mask_for_image(img_path):
+
     with Image.open(img_path) as im:
+
         im = ImageOps.exif_transpose(im)
+
         W, H = im.size
+
     return np.zeros((H, W), dtype=np.uint8)
 
 
+
+
+
 def load_current_photo(s, photo_idx=None):
+
     group = s["queue"][s["idx"]]
+
     if photo_idx is None:
+
         photo_idx = s.get("photo_idx", 0)
+
     photo_idx = max(0, min(int(photo_idx), len(group["images"]) - 1))
+
     img_path = group["images"][photo_idx]
 
+
+
     s["photo_idx"] = photo_idx
+
     s["current_image"] = img_path
+
     if img_path not in s["current_masks"]:
+
         s["current_masks"][img_path] = blank_mask_for_image(img_path)
+
     s["current_mask"] = s["current_masks"][img_path]
+
     s["current_variants"] = compute_filter_variants(img_path)
 
 
+
+
+
 def load_current(s):
+
     """Initialize the current eye and load its first photo."""
+
     s["photo_idx"] = 0
+
     s["current_masks"] = {}
+
     s["current_mask"] = None
+
     s["current_image"] = None
+
     s["current_variants"] = None
+
     load_current_photo(s, 0)
 
 
+
+
+
 def mask_to_rgba_png_bytes(mask_u8):
+
     H, W = mask_u8.shape
+
     rgba = np.zeros((H, W, 4), dtype=np.uint8)
+
     rgba[mask_u8 > 0] = [255, 50, 50, 140]
+
     buf = io.BytesIO()
+
     Image.fromarray(rgba, mode="RGBA").save(buf, format="PNG")
+
     buf.seek(0)
+
     return buf
+
+
+
 
 
 # ── HTML ───────────────────────────────────────────────────────────────────────
 
-HTML = """\
+
+
+HTML = """\\
+
 <!DOCTYPE html>
+
 <html>
+
 <head>
+
 <meta charset="utf-8">
+
 <title>Annotation Tool</title>
+
 <style>
+
   * { box-sizing: border-box; }
+
   body { font-family: sans-serif; background: #1a1a1a; color: #eee;
+
          text-align: center; margin: 0; padding: 20px; user-select: none; }
 
+
+
   /* ── Loader ── */
+
   #loader { max-width: 520px; margin: 80px auto; }
+
   #loader h2 { font-size: 1.8em; margin-bottom: 6px; }
+
   #loader p  { color: #aaa; margin-bottom: 20px; }
+
   #folder-path { font-size: .85em; color: #888; background: #252525;
+
                  padding: 8px 14px; border-radius: 4px; margin-bottom: 6px;
+
                  word-break: break-all; min-height: 34px; }
+
   #manual-entry { display: none; margin: 10px 0; }
+
   #manual-entry input { width: 100%; padding: 8px 10px; background: #252525;
+
                         color: #eee; border: 1px solid #444; border-radius: 4px;
+
                         font-size: .9em; margin-bottom: 6px; }
+
   #load-error  { color: #f44336; margin: 8px 0; font-size: .9em; min-height: 1.2em; }
+
   #folder-stats { color: #4CAF50; margin-top: 10px; font-size: .9em; }
 
+
+
   /* ── Annotator top bar ── */
+
   #change-folder { font-size: .75em; color: #555; cursor: pointer;
+
                    text-decoration: underline; margin-bottom: 8px;
+
                    display: inline-block; }
+
   #change-folder:hover { color: #888; }
+
   #info  { font-size: .9em; color: #aaa; margin-bottom: 4px; }
+
   #fname { font-size: 1em;  color: #ccc; margin-bottom: 8px; word-break: break-all; }
+
   #status { margin-bottom: 10px; font-size: .9em;
+
             display: flex; gap: 20px; justify-content: center; align-items: center; }
+
   .badge        { padding: 2px 10px; border-radius: 4px; font-weight: bold; }
+
   .badge-erase  { background: #c0392b; color: #fff; }
+
   .badge-add    { background: #27ae60; color: #fff; }
+
   .badge-view   { background: #7f8c8d; color: #fff; }
+
   .badge-on     { background: #2980b9; color: #fff; }
+
   .badge-off    { background: #555;    color: #aaa; }
 
+
+
   /* ── Main row: canvas + grade panel ── */
+
   #main-row { display: flex; gap: 20px; justify-content: center; align-items: flex-start; }
+
   #canvas-col { display: flex; flex-direction: column; align-items: center; }
+
   #canvas-viewport {
+
     overflow: auto;
+
     max-width: 700px;
+
     max-height: 700px;
+
     border: 2px solid #444;
+
     background: #111;
+
   }
+
   canvas { display: block; cursor: cell; }
+
   #btns  { margin-top: 14px; display: flex; gap: 30px; justify-content: center; }
 
+
+
   /* ── Same-eye photo carousel ── */
+
   #carousel-wrap { width: min(700px, 100%); margin-top: 12px; }
+
   #carousel-title { font-size: .75em; color: #777; margin-bottom: 7px; }
+
   #carousel-row { display: flex; align-items: center; gap: 8px; }
+
   #carousel { display: flex; gap: 8px; overflow-x: auto; padding: 4px 2px 8px; flex: 1; }
+
   .thumb-btn { padding: 0; background: transparent; border: 2px solid #444; border-radius: 5px;
+
                flex: 0 0 auto; overflow: hidden; width: 92px; height: 72px; }
+
   .thumb-btn.active { border-color: #4CAF50; }
+
   .thumb-btn img { width: 100%; height: 100%; object-fit: cover; display: block; }
+
   .carousel-nav { padding: 8px 11px; background: #444; color: #ddd; flex: 0 0 auto; }
+
   .carousel-nav:disabled { opacity: .35; cursor: default; }
 
+
+
   /* ── Reference panel (left) ── */
+
   #ref-panel {
+
     width: 230px;
+
     flex-shrink: 0;
+
     display: flex;
+
     flex-direction: column;
+
     gap: 8px;
+
     align-items: stretch;
+
   }
+
   #ref-panel-label {
+
     font-size: .72em;
+
     color: #666;
+
     text-transform: uppercase;
+
     letter-spacing: 1.2px;
+
     text-align: center;
+
     border-bottom: 1px solid #333;
+
     padding-bottom: 8px;
+
     margin-bottom: 2px;
+
   }
+
   .ref-img {
+
     width: 100%;
+
     display: block;
+
     border: 1px solid #3a3a3a;
+
     border-radius: 4px;
+
     cursor: zoom-in;
+
     -webkit-user-drag: none;
+
   }
+
+
 
   /* ── Reference zoom overlay ── */
+
   #ref-zoom-overlay {
+
     position: fixed;
+
     inset: 0;
+
     background: rgba(0,0,0,0.78);
+
     display: flex;
+
     align-items: center;
+
     justify-content: center;
+
     z-index: 50;
+
     pointer-events: none;
+
   }
+
   #ref-zoom-img {
+
     object-fit: contain;
+
     border: 2px solid #555;
+
     border-radius: 4px;
+
     display: block;
+
   }
+
+
 
   /* ── Grade panel ── */
+
   #grade-panel {
+
     background: #252525;
+
     border: 1px solid #3a3a3a;
+
     border-radius: 8px;
+
     padding: 18px 20px;
+
     width: 230px;
+
     flex-shrink: 0;
+
     text-align: left;
+
   }
+
   #grade-panel h3 {
+
     margin: 0 0 14px 0;
+
     font-size: .8em;
+
     color: #777;
+
     text-transform: uppercase;
+
     letter-spacing: 1.2px;
+
     text-align: center;
+
     border-bottom: 1px solid #333;
+
     padding-bottom: 10px;
+
   }
+
   .form-section { margin-bottom: 16px; }
+
   .form-label {
+
     font-size: .72em;
+
     color: #666;
+
     text-transform: uppercase;
+
     letter-spacing: .6px;
+
     margin-bottom: 8px;
+
   }
+
   .form-label .req { color: #c0392b; margin-left: 2px; }
+
   .radio-col { display: flex; flex-direction: column; gap: 7px; }
+
   .radio-row { display: flex; flex-direction: row; gap: 16px; flex-wrap: wrap; }
+
   .radio-col label, .radio-row label, .check-label {
+
     display: flex; align-items: center; gap: 7px;
+
     cursor: pointer; font-size: .9em; color: #ccc;
+
   }
+
   .radio-col input[type="radio"],
+
   .radio-row input[type="radio"],
+
   .check-label input[type="checkbox"] {
+
     accent-color: #4CAF50;
+
     cursor: pointer;
+
     width: 14px; height: 14px;
+
     flex-shrink: 0;
+
   }
+
   #notes-input {
+
     width: 100%;
+
     background: #1a1a1a;
+
     border: 1px solid #3a3a3a;
+
     border-radius: 4px;
+
     color: #ccc;
+
     padding: 7px 9px;
+
     font-size: .85em;
+
     resize: vertical;
+
     min-height: 68px;
+
     font-family: sans-serif;
+
     user-select: text;
+
   }
+
   #notes-input:focus { outline: none; border-color: #555; }
+
   .form-hint { font-size: .7em; color: #484848; margin-top: 12px; text-align: center; }
 
+
+
   /* ── Keys / done ── */
+
   #keys  { margin-top: 16px; display: flex; gap: 14px; justify-content: center;
+
            flex-wrap: wrap; }
+
   .key-item { display: inline-flex; align-items: center; gap: 5px;
+
               font-size: .78em; color: #666; }
+
   kbd { background: #2a2a2a; border: 1px solid #555; border-bottom: 2px solid #444;
+
         border-radius: 3px; padding: 1px 7px; font-family: monospace;
+
         font-size: .95em; color: #999; }
+
   #done  { font-size: 1.4em; margin-top: 40px; color: #4CAF50; display: none; }
+
   #done-sub { font-size: .75em; color: #666; margin-top: 8px; }
 
+
+
   /* ── Confirm modal ── */
+
   #confirm-modal { position: fixed; inset: 0; background: rgba(0,0,0,0.65);
+
                    display: flex; align-items: center; justify-content: center;
+
                    z-index: 100; }
+
   #confirm-box   { background: #252525; border: 1px solid #555; border-radius: 10px;
+
                    padding: 36px 48px; text-align: center; min-width: 300px; }
+
   #confirm-msg   { font-size: 1.25em; margin-bottom: 8px; color: #eee; }
+
   #confirm-sub   { font-size: .8em; color: #666; margin-bottom: 28px; }
+
   #confirm-btns  { display: flex; gap: 16px; justify-content: center; }
+
   #confirm-back  { background: #444; color: #ccc; }
+
   #confirm-ok    { color: #fff; }
 
+
+
   /* ── Grader modal ── */
+
   #grader-modal { position: fixed; inset: 0; background: rgba(0,0,0,0.72);
+
                   display: flex; align-items: center; justify-content: center; z-index: 200; }
+
   #grader-box { background: #252525; border: 1px solid #555; border-radius: 10px;
+
                 padding: 28px 30px; width: min(92vw, 430px); text-align: center; }
+
   #grader-title { font-size: 1.25em; color: #eee; margin-bottom: 8px; }
+
   #grader-sub { font-size: .85em; color: #888; margin-bottom: 16px; line-height: 1.4; }
+
   #grader-input { width: 100%; padding: 10px 12px; background: #1a1a1a; color: #eee;
+
                   border: 1px solid #444; border-radius: 6px; font-size: 1.05em;
+
                   text-align: center; text-transform: uppercase; letter-spacing: 1px; }
+
   #grader-input:focus { outline: none; border-color: #666; }
+
   #grader-error { color: #f44336; min-height: 1.2em; font-size: .85em; margin: 10px 0 14px; }
+
   #grader-display { color: #777; margin: 2px 0 12px; font-size: .82em; }
 
+
+
   /* ── Shared buttons ── */
+
   button { padding: 10px 36px; font-size: 1em; font-weight: bold;
+
            border: none; border-radius: 6px; cursor: pointer; }
+
   button:hover { opacity: .85; }
+
   #bkeep              { background: #4CAF50; color: #fff; }
+
   #bkeep:disabled     { background: #2a3d2a; color: #4a5e4a; cursor: not-allowed; opacity: 1; }
+
   #bkeep:disabled:hover { opacity: 1; }
+
   #bdisc     { background: #f44336; color: #fff; }
+
   .btn-blue  { background: #2980b9; color: #fff; }
+
   .btn-grey  { background: #444;    color: #ccc; }
+
 </style>
+
 </head>
+
 <body>
 
+
+
 <!-- ════════════════ GRADER MODAL ════════════════ -->
+
 <div id="grader-modal">
+
   <div id="grader-box">
+
     <div id="grader-title">Enter grader initials</div>
+
     <div id="grader-sub">These initials will be appended to this session's CSV filenames and saved mask filenames.</div>
+
     <input id="grader-input" type="text" maxlength="12" autocomplete="off" spellcheck="false" placeholder="e.g. CB">
+
     <div id="grader-error"></div>
+
     <button class="btn-blue" onclick="submitGrader()">Continue</button>
+
   </div>
+
 </div>
+
+
 
 <!-- ════════════════ LOADER ════════════════ -->
+
 <div id="loader">
+
   <h2>Annotation Tool</h2>
+
   <p>Select a folder of images to begin annotating follicles.</p>
+
   <div id="grader-display">Grader: not set</div>
 
+
+
   <div id="folder-path">No folder selected</div>
+
   <div id="load-error"></div>
 
+
+
   <div style="display:flex; gap:10px; justify-content:center; flex-wrap:wrap; margin-bottom:10px;">
+
     <button class="btn-blue" onclick="browseFolder()">Load from folder</button>
+
     <button class="btn-blue" onclick="browseTxtFile()">Load from .txt file</button>
+    <button class="btn-blue" onclick="browseCsvFile()">Load subset from CSV</button>
+
     <button class="btn-grey" onclick="toggleManual()">Enter path manually</button>
+
   </div>
+
+
 
   <div id="manual-entry">
-    <input id="manual-path" type="text" placeholder="/path/to/folder  or  /path/to/list.txt"
+
+    <input id="manual-path" type="text" placeholder="/path/to/folder, /path/to/list.txt, or /path/to/list.csv"
+
            onkeydown="if(event.key==='Enter') loadManual(document.getElementById('manual-path').value)">
+
     <button class="btn-blue"
+
             onclick="loadManual(document.getElementById('manual-path').value)">Go</button>
+
   </div>
+
+
 
   <div id="folder-stats"></div>
+
 </div>
+
+
 
 <!-- ════════════════ ANNOTATOR ════════════════ -->
+
 <div id="annotator" style="display:none">
-  <span id="change-folder" onclick="showLoader()">&#9650; Change Folder</span>
-  <div id="info">Loading&hellip;</div>
+
+  <span id="change-folder" onclick="showLoader()">▲ Change Folder</span>
+
+  <div id="info">Loading…</div>
+
   <div id="fname"></div>
+
   <div id="status">
+
     <span>Mode: <span id="mode-badge" class="badge badge-add">ADD</span></span>
+
     <span>Mask: <span id="mask-badge" class="badge badge-on">ON</span></span>
+
     <span>Filter: <span id="filter-badge" class="badge badge-off">ORIGINAL</span></span>
+
     <span>Zoom: <span id="zoom-badge" class="badge badge-off">100%</span></span>
+
     <span>Grader: <span id="grader-badge" class="badge badge-off">--</span></span>
+
   </div>
+
+
 
   <!-- Main row: ref panel | canvas | grade panel -->
+
   <div id="main-row">
+
     <div id="ref-panel">
+
       <div id="ref-panel-label">Reference</div>
+
       <img class="ref-img" id="ref-sticker22" src="/ref_img/sticker-22" draggable="false" alt="sticker-22">
+
       <img class="ref-img" id="ref-21"        src="/ref_img/21"         draggable="false" alt="21">
+
     </div>
+
+
 
     <div id="canvas-col">
+
       <div id="canvas-viewport">
+
         <canvas id="c"></canvas>
+
       </div>
+
       <div id="carousel-wrap">
+
         <div id="carousel-title">Photos from this eye</div>
+
         <div id="carousel-row">
-          <button class="carousel-nav" id="prev-photo" type="button">&#9664;</button>
+
+          <button class="carousel-nav" id="prev-photo" type="button">◀</button>
+
           <div id="carousel"></div>
-          <button class="carousel-nav" id="next-photo" type="button">&#9654;</button>
+
+          <button class="carousel-nav" id="next-photo" type="button">▶</button>
+
         </div>
+
       </div>
+
       <div id="btns">
+
         <button id="bdisc" onclick="promptDecide('discard')">Discard (d)</button>
+
         <button id="bkeep" onclick="promptDecide('keep')" disabled>Keep (k)</button>
+
       </div>
+
     </div>
+
+
 
     <div id="grade-panel">
+
       <h3>Grading</h3>
 
+
+
       <!-- TF — mandatory -->
+
       <div class="form-section">
+
         <div class="form-label">TF Grade <span class="req">*</span></div>
+
         <div class="radio-col">
+
           <label><input type="radio" name="tf" value="true"> TF</label>
+
           <label><input type="radio" name="tf" value="false"> No TF</label>
+
         </div>
+
       </div>
+
+
 
       <!-- Confidence — mandatory -->
+
       <div class="form-section">
-        <div class="form-label">Confidence (0&ndash;3) <span class="req">*</span></div>
+
+        <div class="form-label">Confidence (0–3) <span class="req">*</span></div>
+
         <div class="radio-row">
+
           <label><input type="radio" name="confidence" value="0"> 0</label>
+
           <label><input type="radio" name="confidence" value="1"> 1</label>
+
           <label><input type="radio" name="confidence" value="2"> 2</label>
+
           <label><input type="radio" name="confidence" value="3"> 3</label>
+
         </div>
+
       </div>
+
+
 
       <!-- Notes — optional -->
+
       <div class="form-section">
+
         <div class="form-label">Notes</div>
-        <textarea id="notes-input" placeholder="Optional notes&hellip;"></textarea>
+
+        <textarea id="notes-input" placeholder="Optional notes…"></textarea>
+
       </div>
+
+
 
       <!-- TI — optional -->
+
       <div class="form-section">
+
         <div class="form-label">TI</div>
+
         <label class="check-label">
+
           <input type="checkbox" id="ti-check"> TI present
+
         </label>
+
       </div>
+
+
 
       <!-- TI confidence — optional -->
+
       <div class="form-section">
-        <div class="form-label">TI Confidence (0&ndash;3)</div>
+
+        <div class="form-label">TI Confidence (0–3)</div>
+
         <div class="radio-row">
+
           <label><input type="radio" name="ti_confidence" value="0"> 0</label>
+
           <label><input type="radio" name="ti_confidence" value="1"> 1</label>
+
           <label><input type="radio" name="ti_confidence" value="2"> 2</label>
+
           <label><input type="radio" name="ti_confidence" value="3"> 3</label>
+
         </div>
+
       </div>
 
+
+
       <div class="form-hint">* required to keep</div>
+
     </div>
+
   </div><!-- /main-row -->
 
+
+
   <div id="keys">
+
     <span class="key-item"><kbd>v</kbd> view / pan</span>
+
     <span class="key-item"><kbd>a</kbd> add follicle</span>
+
     <span class="key-item"><kbd>e</kbd> erase mode</span>
+
     <span class="key-item"><kbd>g</kbd> toggle mask</span>
+
     <span class="key-item"><kbd>k</kbd> keep</span>
+
     <span class="key-item"><kbd>d</kbd> discard</span>
+
     <span class="key-item"><kbd>1</kbd> original</span>
+
     <span class="key-item"><kbd>2</kbd> sharpen</span>
+
     <span class="key-item"><kbd>3</kbd> gray-green</span>
+
     <span class="key-item"><kbd>4</kbd> sat-map</span>
+
     <span class="key-item"><kbd>[</kbd>/<kbd>]</kbd> previous/next photo</span>
+
   </div>
+
   <div id="done">
+
     <div id="done-msg"></div>
+
     <div id="done-sub">
+
       <span style="cursor:pointer;text-decoration:underline;color:#888"
+
             onclick="showLoader()">Load a different folder</span>
+
     </div>
+
   </div>
+
 </div>
+
+
 
 <!-- ════════════════ REF ZOOM OVERLAY ════════════════ -->
+
 <div id="ref-zoom-overlay" style="display:none">
+
   <img id="ref-zoom-img" draggable="false" alt="">
+
 </div>
+
+
 
 <!-- ════════════════ CONFIRM MODAL ════════════════ -->
+
 <div id="confirm-modal" style="display:none">
+
   <div id="confirm-box">
+
     <div id="confirm-msg"></div>
-    <div id="confirm-sub"><kbd>Enter</kbd> confirm &nbsp;&nbsp; <kbd>Esc</kbd> go back</div>
+
+    <div id="confirm-sub"><kbd>Enter</kbd> confirm    <kbd>Esc</kbd> go back</div>
+
     <div id="confirm-btns">
+
       <button id="confirm-back" onclick="closeConfirm()">Go back</button>
+
       <button id="confirm-ok"   onclick="confirmDecide()">Confirm</button>
+
     </div>
+
   </div>
+
 </div>
 
+
+
 <script>
+
 const canvas   = document.getElementById('c');
+
 const ctx      = canvas.getContext('2d');
+
 const viewport = document.getElementById('canvas-viewport');
 
+
+
 let baseImg         = null;
+
 let maskImg         = null;
+
 let showMask        = true;
+
 let editMode        = 'view';
+
 let dragStart          = null;
+
 let addDragClientStart = null;
+
 let deleteBoxAnchor    = null;
+
 let viewPanAnchor      = null;
+
 let pending            = false;
+
 const DRAG_THRESHOLD   = 5;
 
+
+
 const ZOOM_LEVELS = [1.0, 1.5, 2.0, 2.5];
+
 let zoomIndex = 0;
+
 let baseDisplayWidth  = 0;
+
 let baseDisplayHeight = 0;
 
+
+
 let currentFilter  = 'original';
+
 let filterVariants = {};
+
 let eyeImages      = [];
+
 let activePhotoIdx = 0;
+
 let currentGrader  = "";
 
+
+
 function setGraderUI(grader) {
+
   currentGrader = grader || '';
+
   document.getElementById('grader-display').textContent = 'Grader: ' + (currentGrader || 'not set');
+
   document.getElementById('grader-badge').textContent = currentGrader || '--';
+
   document.getElementById('grader-badge').className = currentGrader ? 'badge badge-on' : 'badge badge-off';
+
 }
+
+
 
 async function submitGrader() {
+
   const input = document.getElementById('grader-input');
+
   const errorEl = document.getElementById('grader-error');
+
   errorEl.textContent = '';
 
+
+
   try {
+
     const response = await fetch('/set_grader', {
+
       method: 'POST',
+
       headers: { 'Content-Type': 'application/json' },
+
       body: JSON.stringify({ grader: input.value }),
+
     });
+
     const res = await response.json();
+
     if (!response.ok || res.error) {
+
       errorEl.textContent = res.error || 'Could not save grader initials.';
+
       return;
+
     }
+
     setGraderUI(res.grader);
+
     input.value = res.grader;
+
     document.getElementById('grader-modal').style.display = 'none';
+
   } catch (err) {
+
     console.error(err);
+
     errorEl.textContent = 'Could not communicate with the Python server.';
+
   }
+
 }
 
+
+
 document.addEventListener('DOMContentLoaded', () => {
+
   const input = document.getElementById('grader-input');
+
   input.addEventListener('keydown', e => {
+
     if (e.key === 'Enter') {
+
       e.preventDefault();
+
       submitGrader();
+
     }
+
   });
+
   setTimeout(() => input.focus(), 0);
+
 });
+
+
 
 // ── Form validation ───────────────────────────────────────────────────────────
 
+
+
 function getTFValue() {
+
   const el = document.querySelector('input[name="tf"]:checked');
+
   return el ? el.value : null;
+
 }
+
+
 
 function getConfidenceValue() {
+
   const el = document.querySelector('input[name="confidence"]:checked');
+
   return el ? el.value : null;
+
 }
+
+
 
 function validateForm() {
+
   const ok = getTFValue() !== null && getConfidenceValue() !== null;
+
   document.getElementById('bkeep').disabled = !ok;
+
 }
+
+
 
 function resetForm() {
+
   document.querySelectorAll('input[name="tf"]').forEach(r => { r.checked = false; });
+
   document.querySelectorAll('input[name="confidence"]').forEach(r => { r.checked = false; });
+
   document.getElementById('notes-input').value = '';
+
   document.getElementById('ti-check').checked  = false;
+
   document.querySelectorAll('input[name="ti_confidence"]').forEach(r => { r.checked = false; });
+
   validateForm();
+
 }
 
+
+
 document.querySelectorAll('input[name="tf"], input[name="confidence"]').forEach(r => {
+
   r.addEventListener('change', validateForm);
+
 });
+
+
 
 // ── Reference image zoom ──────────────────────────────────────────────────────
 
+
+
 function showRefZoom(img) {
+
   const rect    = canvas.getBoundingClientRect();
+
   const w       = rect.width  || 700;
+
   const h       = rect.height || 700;
+
   const overlay = document.getElementById('ref-zoom-overlay');
+
   const zoomImg = document.getElementById('ref-zoom-img');
+
   zoomImg.src          = img.src;
+
   zoomImg.style.width  = w + 'px';
+
   zoomImg.style.height = h + 'px';
+
   overlay.style.display = 'flex';
+
 }
+
+
 
 function hideRefZoom() {
+
   document.getElementById('ref-zoom-overlay').style.display = 'none';
+
 }
 
+
+
 document.querySelectorAll('.ref-img').forEach(img => {
+
   img.addEventListener('mousedown', e => {
+
     e.preventDefault();
+
     showRefZoom(img);
+
     function onUp() {
+
       hideRefZoom();
+
       document.removeEventListener('mouseup', onUp);
+
     }
+
     document.addEventListener('mouseup', onUp);
+
   });
+
 });
+
+
 
 // ── Loader ───────────────────────────────────────────────────────────────────
 
+
+
 function setError(msg) {
+
   document.getElementById('load-error').textContent = msg || '';
+
 }
+
+
 
 function toggleManual() {
+
   const el = document.getElementById('manual-entry');
+
   el.style.display = el.style.display === 'none' ? 'block' : 'none';
+
 }
+
+
 
 async function browseFolder() {
+
   setError('');
+
   const res = await fetch('/browse').then(r => r.json());
+
   if (!res.folder) {
+
     if (res.error) {
+
       setError('Native browser unavailable: ' + res.error);
+
       document.getElementById('manual-entry').style.display = 'block';
+
     }
+
     return;
+
   }
+
   await loadFolder(res.folder);
+
 }
+
+
 
 async function browseTxtFile() {
+
   setError('');
+
   const res = await fetch('/browse_file').then(r => r.json());
+
   if (!res.path) {
+
     if (res.error) {
+
       setError('Native browser unavailable: ' + res.error);
+
       document.getElementById('manual-entry').style.display = 'block';
+
     }
+
     return;
+
   }
+
   await loadTxt(res.path);
+
 }
 
+
+
 function loadManual(val) {
+
   if (!val || !val.trim()) { setError('No path specified.'); return; }
+
   if (val.trim().toLowerCase().endsWith('.txt')) {
+
     loadTxt(val.trim());
+
   } else {
+
     loadFolder(val.trim());
+
+  }
+
+}
+
+
+
+async function browseCsvFile() {
+  setError('');
+  const res = await fetch('/browse_csv').then(r => r.json());
+  if (!res.path) {
+    if (res.error) setError('Native file browser unavailable: ' + res.error);
+    return;
+  }
+  await loadCsv(res.path);
+}
+
+async function loadCsv(csvPath) {
+  if (!csvPath || !csvPath.trim()) { setError('No CSV selected.'); return; }
+  setError('');
+  // CSV provides patient IDs plus image filenames; choose the image folder.
+  const res = await fetch('/browse').then(r => r.json());
+  if (!res.folder) {
+    if (res.error) setError('Folder picker unavailable: ' + res.error);
+    return;
+  }
+  document.getElementById('folder-path').textContent = res.folder + ' (filtered by ' + csvPath + ')';
+  try {
+    const response = await fetch('/load_csv', {
+      method: 'POST',
+      headers: {'Content-Type': 'application/json'},
+      body: JSON.stringify({path: csvPath, folder: res.folder}),
+    });
+    const result = await response.json();
+    if (!response.ok || result.error) {
+      setError(result.error || 'Unable to load CSV');
+      return;
+    }
+    startAnnotating(res.folder, result);
+    if (result.missing_count) {
+      const example = result.missing_examples.join(', ');
+      window.alert(`${result.matched} images matched. ${result.missing_count} CSV filenames were not found in the chosen folder.` +
+                   (example ? `\nExamples: ${example}` : ''));
+    }
+  } catch (err) {
+    console.error(err);
+    setError('Unable to load the CSV: ' + err);
   }
 }
 
 async function loadFolder(folder) {
+
   if (!folder || !folder.trim()) { setError('No folder specified.'); return; }
+
   setError('');
+
   document.getElementById('folder-path').textContent = folder;
 
+
+
   try {
+
     const response = await fetch('/load_folder', {
+
       method:  'POST',
+
       headers: { 'Content-Type': 'application/json' },
+
       body:    JSON.stringify({ folder: folder.trim() }),
+
     });
 
+
+
     const text = await response.text();
+
     let res;
+
     try {
+
       res = JSON.parse(text);
+
     } catch (err) {
+
       console.error('Server response:', text);
+
       setError('Python encountered an error while loading the folder. Check Terminal for details.');
+
       return;
+
     }
 
+
+
     if (!response.ok || res.error) {
+
       setError(res.error || 'Unable to load folder.');
+
       return;
+
     }
+
     startAnnotating(folder, res);
+
   } catch (err) {
+
     console.error(err);
+
     setError('Could not communicate with the Python server: ' + err);
+
   }
+
 }
+
+
 
 async function loadTxt(path) {
+
   if (!path || !path.trim()) { setError('No file specified.'); return; }
+
   setError('');
+
   document.getElementById('folder-path').textContent = path;
 
+
+
   try {
+
     const response = await fetch('/load_txt', {
+
       method:  'POST',
+
       headers: { 'Content-Type': 'application/json' },
+
       body:    JSON.stringify({ path: path.trim() }),
+
     });
 
+
+
     const text = await response.text();
+
     let res;
+
     try {
+
       res = JSON.parse(text);
+
     } catch (err) {
+
       console.error('Server response:', text);
+
       setError('Python encountered an error while loading the image list. Check Terminal for details.');
+
       return;
+
     }
+
+
 
     if (!response.ok || res.error) {
+
       setError(res.error || 'Unable to load image list.');
+
       return;
+
     }
+
     startAnnotating(path, res);
+
   } catch (err) {
+
     console.error(err);
+
     setError('Could not communicate with the Python server: ' + err);
+
   }
+
 }
+
+
 
 function startAnnotating(label, res) {
+
   document.getElementById('folder-stats').textContent =
+
     res.total_images + ' images in ' + res.total + ' eyes  |  ' +
+
     res.seen  + ' eyes already reviewed  |  ' +
+
     res.remaining + ' eyes remaining';
 
+
+
   document.getElementById('loader').style.display    = 'none';
+
   document.getElementById('annotator').style.display = 'block';
+
   document.getElementById('done').style.display      = 'none';
+
   canvas.style.display = 'block';
+
   document.getElementById('btns').style.display      = 'flex';
+
   document.getElementById('grade-panel').style.display = 'block';
+
   load();
+
 }
 
+
+
 function showLoader() {
+
   document.getElementById('annotator').style.display = 'none';
+
   document.getElementById('loader').style.display    = 'block';
+
   document.getElementById('folder-stats').textContent = '';
+
   setError('');
+
 }
+
+
 
 // ── Utilities ────────────────────────────────────────────────────────────────
 
+
+
 function loadImg(src) {
+
   return new Promise((res, rej) => {
+
     const i = new Image();
+
     i.onload  = () => res(i);
+
     i.onerror = rej;
+
     i.src     = src;
+
   });
+
 }
+
+
 
 function clientToImage(e) {
+
   const rect   = canvas.getBoundingClientRect();
+
   const scaleX = canvas.width  / rect.width;
+
   const scaleY = canvas.height / rect.height;
+
   return {
+
     x: Math.round((e.clientX - rect.left) * scaleX),
+
     y: Math.round((e.clientY - rect.top)  * scaleY),
+
   };
+
 }
+
+
 
 function redraw(circlePreview, boxPreview) {
+
   ctx.clearRect(0, 0, canvas.width, canvas.height);
+
   if (baseImg) ctx.drawImage(baseImg, 0, 0);
+
   if (showMask && maskImg) ctx.drawImage(maskImg, 0, 0);
+
   if (circlePreview) {
+
     const { x, y, r } = circlePreview;
+
     ctx.beginPath();
+
     ctx.arc(x, y, Math.max(1, r), 0, Math.PI * 2);
+
     ctx.fillStyle   = 'rgba(255, 255, 0, 0.35)';
+
     ctx.fill();
+
     ctx.strokeStyle = 'rgba(255, 220, 0, 0.9)';
+
     ctx.lineWidth   = 2;
+
     ctx.stroke();
+
   }
+
   if (boxPreview) {
+
     const { x0, y0, x1, y1 } = boxPreview;
+
     ctx.fillStyle   = 'rgba(255, 80, 80, 0.15)';
+
     ctx.fillRect(x0, y0, x1 - x0, y1 - y0);
+
     ctx.strokeStyle = 'rgba(255, 80, 80, 0.9)';
+
     ctx.lineWidth   = 2;
+
     ctx.setLineDash([6, 3]);
+
     ctx.strokeRect(x0, y0, x1 - x0, y1 - y0);
+
     ctx.setLineDash([]);
+
   }
+
 }
+
+
 
 function updateModeUI() {
+
   const badge = document.getElementById('mode-badge');
+
   if (editMode === 'delete') {
+
     badge.textContent   = 'ERASE';
+
     badge.className     = 'badge badge-erase';
+
     canvas.style.cursor = 'crosshair';
+
   } else if (editMode === 'add') {
+
     badge.textContent   = 'ADD';
+
     badge.className     = 'badge badge-add';
+
     canvas.style.cursor = 'cell';
+
   } else {
+
     badge.textContent   = 'VIEW';
+
     badge.className     = 'badge badge-view';
+
     canvas.style.cursor = ZOOM_LEVELS[zoomIndex] > 1 ? 'grab' : 'default';
+
   }
+
 }
+
+
 
 function updateMaskUI() {
+
   const badge = document.getElementById('mask-badge');
+
   badge.textContent = showMask ? 'ON' : 'OFF';
+
   badge.className   = showMask ? 'badge badge-on' : 'badge badge-off';
+
 }
+
+
 
 function updateFilterUI() {
+
   const badge  = document.getElementById('filter-badge');
+
   const labels = { original: 'ORIGINAL', sharpen: 'SHARPEN', grayscale_green: 'GRAY-G', sat_heatmap: 'SAT-MAP' };
+
   badge.textContent = labels[currentFilter] || currentFilter.toUpperCase();
+
   badge.className   = currentFilter === 'original' ? 'badge badge-off' : 'badge badge-on';
+
 }
+
+
 
 function updateZoomUI() {
+
   const pct = Math.round(ZOOM_LEVELS[zoomIndex] * 100);
+
   const badge = document.getElementById('zoom-badge');
+
   badge.textContent = pct + '%';
+
   badge.className = zoomIndex === 0 ? 'badge badge-off' : 'badge badge-on';
+
 }
+
+
 
 function applyZoom() {
+
   const factor = ZOOM_LEVELS[zoomIndex];
+
   canvas.style.width  = Math.round(baseDisplayWidth  * factor) + 'px';
+
   canvas.style.height = Math.round(baseDisplayHeight * factor) + 'px';
+
   updateZoomUI();
+
   updateModeUI();
+
 }
+
+
 
 function resetZoom() {
+
   zoomIndex = 0;
+
   if (baseDisplayWidth > 0 && baseDisplayHeight > 0) applyZoom();
+
   viewport.scrollLeft = 0;
+
   viewport.scrollTop  = 0;
+
 }
+
+
 
 function cycleZoom(clientX, clientY) {
+
   const oldRect = canvas.getBoundingClientRect();
+
   const imageXFraction = oldRect.width  > 0 ? (clientX - oldRect.left) / oldRect.width  : 0.5;
+
   const imageYFraction = oldRect.height > 0 ? (clientY - oldRect.top)  / oldRect.height : 0.5;
 
+
+
   zoomIndex = (zoomIndex + 1) % ZOOM_LEVELS.length;
+
   applyZoom();
 
+
+
   // Keep the clicked region near the center of the viewport after zooming.
+
   const newDisplayW = baseDisplayWidth  * ZOOM_LEVELS[zoomIndex];
+
   const newDisplayH = baseDisplayHeight * ZOOM_LEVELS[zoomIndex];
+
   viewport.scrollLeft = Math.max(0, imageXFraction * newDisplayW - viewport.clientWidth  / 2);
+
   viewport.scrollTop  = Math.max(0, imageYFraction * newDisplayH - viewport.clientHeight / 2);
+
 }
 
+
+
 function setFilter(f) {
+
   if (!filterVariants[f]) return;
+
   currentFilter = f;
+
   baseImg       = filterVariants[f];
+
   updateFilterUI();
+
   redraw();
+
 }
+
+
 
 // ── Same-eye photo carousel ──────────────────────────────────────────────────
 
+
+
 function renderCarousel(images, activeIdx) {
+
   eyeImages = images || [];
+
   activePhotoIdx = activeIdx || 0;
+
   const strip = document.getElementById('carousel');
+
   strip.innerHTML = '';
 
+
+
   eyeImages.forEach((item, i) => {
+
     const btn = document.createElement('button');
+
     btn.type = 'button';
+
     btn.className = 'thumb-btn' + (i === activePhotoIdx ? ' active' : '');
+
     btn.title = item.filename;
 
+
+
     const img = document.createElement('img');
+
     img.src = '/thumbnail?i=' + i + '&t=' + Date.now();
+
     img.alt = item.filename;
+
     btn.appendChild(img);
+
     btn.addEventListener('click', () => selectPhoto(i));
+
     strip.appendChild(btn);
+
   });
+
   updateCarouselNav();
+
 }
+
+
 
 function updateCarouselNav() {
+
   document.getElementById('prev-photo').disabled = activePhotoIdx <= 0;
+
   document.getElementById('next-photo').disabled = activePhotoIdx >= eyeImages.length - 1;
+
   document.querySelectorAll('.thumb-btn').forEach((b, i) => {
+
     b.classList.toggle('active', i === activePhotoIdx);
+
   });
+
 }
+
+
 
 async function selectPhoto(i) {
+
   if (pending || i < 0 || i >= eyeImages.length || i === activePhotoIdx) return;
+
   const resp = await fetch('/select_photo', {
+
     method: 'POST',
+
     headers: { 'Content-Type': 'application/json' },
+
     body: JSON.stringify({ index: i }),
+
   });
+
   if (!resp.ok) {
+
     console.error(await resp.text());
+
     return;
+
   }
+
   activePhotoIdx = i;
+
   updateCarouselNav();
+
   document.getElementById('fname').textContent = eyeImages[i].filename;
+
   currentFilter = 'original';
+
   updateFilterUI();
+
   await loadPhotoAssets(true);  // preserve current zoom while moving within the same eye
+
 }
 
+
+
 document.getElementById('prev-photo').addEventListener('click', () => selectPhoto(activePhotoIdx - 1));
+
 document.getElementById('next-photo').addEventListener('click', () => selectPhoto(activePhotoIdx + 1));
+
+
 
 // ── Data fetching ─────────────────────────────────────────────────────────────
 
+
+
 async function fetchMask() {
+
   const resp = await fetch('/mask_png?t=' + Date.now());
+
   if (!resp.ok) return null;
+
   return loadImg(URL.createObjectURL(await resp.blob()));
+
 }
+
+
 
 async function loadPhotoAssets(preserveZoom = false) {
+
   const savedZoomIndex = zoomIndex;
+
   const savedScrollLeft = viewport.scrollLeft;
+
   const savedScrollTop  = viewport.scrollTop;
 
+
+
   const t = Date.now();
+
   const [imgOrig, imgSharp, imgGray, imgSat, msk] = await Promise.all([
+
     loadImg('/image_variant?f=original&t='        + t),
+
     loadImg('/image_variant?f=sharpen&t='         + t),
+
     loadImg('/image_variant?f=grayscale_green&t=' + t),
+
     loadImg('/image_variant?f=sat_heatmap&t='     + t),
+
     fetchMask(),
+
   ]);
+
   filterVariants = { original: imgOrig, sharpen: imgSharp, grayscale_green: imgGray, sat_heatmap: imgSat };
+
   baseImg       = filterVariants[currentFilter];
+
   maskImg       = msk;
+
   canvas.width  = imgOrig.naturalWidth;
+
   canvas.height = imgOrig.naturalHeight;
 
+
+
   // Match the old 700 x 700 maximum display size at 100% zoom.
+
   const fitScale = Math.min(1, 700 / imgOrig.naturalWidth, 700 / imgOrig.naturalHeight);
+
   baseDisplayWidth  = Math.round(imgOrig.naturalWidth  * fitScale);
+
   baseDisplayHeight = Math.round(imgOrig.naturalHeight * fitScale);
+
   viewport.style.width  = baseDisplayWidth + 'px';
+
   viewport.style.height = baseDisplayHeight + 'px';
+
   canvas.style.display = 'block';
 
+
+
   if (preserveZoom) {
+
     zoomIndex = Math.max(0, Math.min(savedZoomIndex, ZOOM_LEVELS.length - 1));
+
     applyZoom();
+
     viewport.scrollLeft = savedScrollLeft;
+
     viewport.scrollTop  = savedScrollTop;
+
   } else {
+
     resetZoom();
+
   }
+
+
 
   redraw();
+
 }
+
+
 
 async function load() {
+
   const d = await fetch('/current').then(r => r.json());
+
   if (d.done) {
+
     canvas.style.display = 'none';
+
     viewport.style.display = 'none';
+
     document.getElementById('carousel-wrap').style.display = 'none';
+
     document.getElementById('btns').style.display        = 'none';
+
     document.getElementById('grade-panel').style.display = 'none';
+
     document.getElementById('done').style.display        = 'block';
+
     document.getElementById('done-msg').textContent      = d.message;
+
     document.getElementById('info').textContent          = '';
+
     return;
+
   }
 
+
+
   viewport.style.display = 'block';
+
   document.getElementById('carousel-wrap').style.display = 'block';
+
   document.getElementById('grade-panel').style.display = 'block';
+
   document.getElementById('info').textContent =
+
     d.reviewed + ' / ' + d.total + ' eyes reviewed  |  ' + d.remaining + ' remaining  |  ' +
+
     d.images.length + ' photos in this eye';
+
   if (d.grader) setGraderUI(d.grader);
+
   document.getElementById('fname').textContent = d.filename;
 
+
+
   // Reset mode, filter, and grading form once per new eye.
+
   editMode      = 'view';
+
   currentFilter = 'original';
+
   updateModeUI();
+
   updateMaskUI();
+
   updateFilterUI();
+
   resetForm();
 
+
+
   renderCarousel(d.images, d.photo_index);
+
   await loadPhotoAssets();
+
 }
+
+
+
 
 
 async function applyEdit(body) {
+
   if (pending) return;
+
   pending = true;
+
   try {
+
     const resp = await fetch('/mask_edit', {
+
       method:  'POST',
+
       headers: { 'Content-Type': 'application/json' },
+
       body:    JSON.stringify(body),
+
     });
+
     if (!resp.ok) return;
+
     maskImg = await loadImg(URL.createObjectURL(await resp.blob()));
+
     redraw();
+
   } finally {
+
     pending = false;
+
   }
+
 }
+
+
 
 let pendingAction = null;
 
+
+
 function promptDecide(action) {
+
   // Block keep if mandatory grading fields are not filled
+
   if (action === 'keep' && document.getElementById('bkeep').disabled) return;
+
   pendingAction = action;
+
   const msg = document.getElementById('confirm-msg');
+
   const btn = document.getElementById('confirm-ok');
+
   if (action === 'keep') {
+
     msg.textContent      = 'Keep this image?';
+
     btn.style.background = '#4CAF50';
+
   } else {
+
     msg.textContent      = 'Discard this image?';
+
     btn.style.background = '#f44336';
+
   }
+
   document.getElementById('confirm-modal').style.display = 'flex';
+
 }
+
+
 
 function closeConfirm() {
+
   document.getElementById('confirm-modal').style.display = 'none';
+
   pendingAction = null;
+
 }
+
+
 
 function confirmDecide() {
+
   if (!pendingAction) return;
+
   const action = pendingAction;
+
   closeConfirm();
+
   decide(action);
+
 }
 
+
+
 async function decide(action) {
+
   dragStart       = null;
+
   deleteBoxAnchor = null;
+
   const body = { action };
+
   if (action === 'keep') {
+
     body.tf         = getTFValue() === 'true';
+
     body.confidence = parseInt(getConfidenceValue(), 10);
+
     body.notes      = document.getElementById('notes-input').value.trim();
+
     body.ti         = document.getElementById('ti-check').checked;
+
     const tiConfEl  = document.querySelector('input[name="ti_confidence"]:checked');
+
     body.ti_confidence = tiConfEl ? parseInt(tiConfEl.value, 10) : null;
+
   }
+
   await fetch('/decide', {
+
     method:  'POST',
+
     headers: { 'Content-Type': 'application/json' },
+
     body:    JSON.stringify(body),
+
   });
+
   load();
+
 }
+
+
 
 // ── Canvas mouse events ───────────────────────────────────────────────────────
 
+
+
 canvas.addEventListener('mousedown', e => {
+
   if (e.button !== 0) return;
+
   const pos = clientToImage(e);
+
   if (editMode === 'add') {
+
     dragStart = pos;
+
     addDragClientStart = { clientX: e.clientX, clientY: e.clientY };
+
   } else if (editMode === 'delete') {
+
     deleteBoxAnchor = { clientX: e.clientX, clientY: e.clientY, imgPos: pos };
+
   } else {
+
     viewPanAnchor = {
+
       clientX: e.clientX,
+
       clientY: e.clientY,
+
       scrollLeft: viewport.scrollLeft,
+
       scrollTop: viewport.scrollTop,
+
     };
+
     canvas.style.cursor = ZOOM_LEVELS[zoomIndex] > 1 ? 'grabbing' : 'default';
+
   }
+
 });
+
+
 
 canvas.addEventListener('mousemove', e => {
+
   if (editMode === 'add' && dragStart) {
+
     const pos = clientToImage(e);
+
     const r   = Math.round(Math.hypot(pos.x - dragStart.x, pos.y - dragStart.y));
+
     redraw({ x: dragStart.x, y: dragStart.y, r }, null);
+
   } else if (editMode === 'delete' && deleteBoxAnchor) {
+
     const dx = e.clientX - deleteBoxAnchor.clientX;
+
     const dy = e.clientY - deleteBoxAnchor.clientY;
+
     if (Math.hypot(dx, dy) > DRAG_THRESHOLD) {
+
       const pos = clientToImage(e);
+
       const a   = deleteBoxAnchor.imgPos;
+
       redraw(null, {
+
         x0: Math.min(a.x, pos.x), y0: Math.min(a.y, pos.y),
+
         x1: Math.max(a.x, pos.x), y1: Math.max(a.y, pos.y),
+
       });
+
     }
+
   } else if (editMode === 'view' && viewPanAnchor) {
+
     const dx = e.clientX - viewPanAnchor.clientX;
+
     const dy = e.clientY - viewPanAnchor.clientY;
+
     viewport.scrollLeft = viewPanAnchor.scrollLeft - dx;
+
     viewport.scrollTop  = viewPanAnchor.scrollTop - dy;
+
   }
+
 });
+
+
 
 canvas.addEventListener('mouseup', e => {
+
   if (editMode === 'add' && dragStart) {
+
     const pos = clientToImage(e);
+
     const r   = Math.round(Math.hypot(pos.x - dragStart.x, pos.y - dragStart.y));
+
     const cx  = dragStart.x;
+
     const cy  = dragStart.y;
+
     dragStart = null;
+
     addDragClientStart = null;
+
+
 
     if (r > 0) {
+
       applyEdit({ action: 'add', x: cx, y: cy, r });
+
     } else {
+
       redraw();
+
     }
+
   } else if (editMode === 'delete' && deleteBoxAnchor) {
+
     const dx     = e.clientX - deleteBoxAnchor.clientX;
+
     const dy     = e.clientY - deleteBoxAnchor.clientY;
+
     const anchor = deleteBoxAnchor;
+
     deleteBoxAnchor = null;
+
     if (Math.hypot(dx, dy) > DRAG_THRESHOLD) {
+
       const pos = clientToImage(e);
+
       const a   = anchor.imgPos;
+
       applyEdit({
+
         action: 'delete_box',
+
         x0: Math.min(a.x, pos.x), y0: Math.min(a.y, pos.y),
+
         x1: Math.max(a.x, pos.x), y1: Math.max(a.y, pos.y),
+
       });
+
     } else {
+
       applyEdit({ action: 'delete', x: anchor.imgPos.x, y: anchor.imgPos.y });
+
     }
+
   } else if (editMode === 'view' && viewPanAnchor) {
+
     const dx = e.clientX - viewPanAnchor.clientX;
+
     const dy = e.clientY - viewPanAnchor.clientY;
+
     const moved = Math.hypot(dx, dy) > DRAG_THRESHOLD;
+
     viewPanAnchor = null;
+
     updateModeUI();
+
     if (!moved) {
+
       // A click zooms 100% -> 150% -> 200% -> 250% -> 100%.
+
       cycleZoom(e.clientX, e.clientY);
+
     }
+
   }
+
 });
 
+
+
 canvas.addEventListener('mouseleave', () => {
+
   if (dragStart) {
+
     dragStart = null;
+
     addDragClientStart = null;
+
     redraw();
+
   }
+
   if (deleteBoxAnchor) {
+
     deleteBoxAnchor = null;
+
     redraw();
+
   }
+
   if (viewPanAnchor) {
+
     viewPanAnchor = null;
+
     updateModeUI();
+
   }
+
 });
+
+
 
 // ── Keyboard events ───────────────────────────────────────────────────────────
 
+
+
 document.addEventListener('keydown', e => {
+
   if (document.getElementById('confirm-modal').style.display !== 'none') {
+
     if (e.key === 'Enter')  { e.preventDefault(); confirmDecide(); }
+
     if (e.key === 'Escape') { closeConfirm(); }
+
     return;
+
   }
+
   if (['INPUT', 'TEXTAREA'].includes(e.target.tagName)) return;
+
   if (document.getElementById('annotator').style.display === 'none') return;
+
   switch (e.key) {
+
     case 'g':
+
       showMask = !showMask;
+
       updateMaskUI();
+
       redraw();
+
       break;
+
     case 'e': editMode = 'delete'; updateModeUI(); break;
+
     case 'a': editMode = 'add';    updateModeUI(); break;
+
     case 'v': editMode = 'view';   updateModeUI(); break;
+
     case 'k': promptDecide('keep');    break;   // blocked internally if form incomplete
+
     case 'd': promptDecide('discard'); break;
+
     case '1': setFilter('original');         break;
+
     case '2': setFilter('sharpen');          break;
+
     case '3': setFilter('grayscale_green');  break;
+
     case '4': setFilter('sat_heatmap');      break;
+
     case 'ArrowLeft':
+
       e.preventDefault();
+
       selectPhoto(activePhotoIdx - 1);
+
       break;
+
     case 'ArrowRight':
+
       e.preventDefault();
+
       selectPhoto(activePhotoIdx + 1);
+
       break;
+
     case '[': selectPhoto(activePhotoIdx - 1);  break;
+
     case ']': selectPhoto(activePhotoIdx + 1);  break;
+
   }
+
 });
+
 </script>
+
 </body>
+
 </html>
+
 """
+
+
+
 
 
 # ── Flask routes ───────────────────────────────────────────────────────────────
 
+
+
 @app.route("/")
+
 def index():
+
     return HTML
 
 
+
+
+
 @app.route("/browse")
+
 def browse():
+
     """Open the native macOS folder chooser without Tkinter.
 
+
+
     Tkinter dialogs can block a single-threaded Flask server on macOS.
+
     AppleScript gives us the native Finder dialog and returns a POSIX path.
+
     """
+
     try:
+
         import subprocess
 
+
+
         result = subprocess.run(
+
             [
+
                 "osascript",
+
                 "-e",
+
                 'POSIX path of (choose folder with prompt "Select Image Folder")',
+
             ],
+
             capture_output=True,
+
             text=True,
+
         )
 
+
+
         if result.returncode != 0:
+
             # AppleScript returns a non-zero exit code when the user cancels.
+
             return jsonify({"folder": "", "error": None})
 
+
+
         return jsonify({"folder": result.stdout.strip(), "error": None})
+
     except Exception as exc:
+
         return jsonify({"folder": "", "error": str(exc)})
 
 
+
+
+
 @app.route("/browse_file")
+
 def browse_file():
+
     """Open the native macOS file chooser for a .txt image list."""
+
     try:
+
         import subprocess
 
+
+
         script = (
+
             'POSIX path of (choose file with prompt "Select image-list .txt file" '
+
             'of type {"txt"})'
+
         )
+
         result = subprocess.run(
+
             ["osascript", "-e", script],
+
             capture_output=True,
+
             text=True,
+
         )
+
+
 
         if result.returncode != 0:
+
             return jsonify({"path": "", "error": None})
 
+
+
+        return jsonify({"path": result.stdout.strip(), "error": None})
+
+    except Exception as exc:
+
+        return jsonify({"path": "", "error": str(exc)})
+
+
+
+
+
+@app.route("/set_grader", methods=["POST"])
+
+def set_grader():
+
+    data = request.get_json(silent=True) or {}
+
+    grader = sanitize_grader_initials(data.get("grader", ""))
+
+    if not grader:
+
+        return jsonify({"error": "Please enter grader initials (letters and/or numbers)."}), 400
+
+    STATE["grader"] = grader
+
+    return jsonify({
+
+        "grader": grader,
+
+        "keep_csv": keep_csv_name(),
+
+        "discard_csv": discard_csv_name(),
+
+        "eye_grades_csv": eye_grades_csv_name(),
+
+    })
+
+
+
+
+
+@app.route("/browse_csv")
+def browse_csv():
+    """Choose a CSV file with the native macOS file picker."""
+    try:
+        import subprocess
+        script = ('POSIX path of (choose file with prompt '
+                  '"Select CSV listing images to grade" of type {"csv"})')
+        result = subprocess.run(["osascript", "-e", script], capture_output=True, text=True)
+        if result.returncode != 0:
+            return jsonify({"path": "", "error": None})
         return jsonify({"path": result.stdout.strip(), "error": None})
     except Exception as exc:
         return jsonify({"path": "", "error": str(exc)})
 
 
-@app.route("/set_grader", methods=["POST"])
-def set_grader():
+@app.route("/load_csv", methods=["POST"])
+def load_csv():
+    if not current_grader():
+        return jsonify({"error": "Please enter grader initials first."}), 400
     data = request.get_json(silent=True) or {}
-    grader = sanitize_grader_initials(data.get("grader", ""))
-    if not grader:
-        return jsonify({"error": "Please enter grader initials (letters and/or numbers)."}), 400
-    STATE["grader"] = grader
-    return jsonify({
-        "grader": grader,
-        "keep_csv": keep_csv_name(),
-        "discard_csv": discard_csv_name(),
-        "eye_grades_csv": eye_grades_csv_name(),
-    })
+    csv_path = data.get("path", "").strip()
+    folder = data.get("folder", "").strip()
+    if not os.path.isfile(csv_path) or not csv_path.lower().endswith(".csv"):
+        return jsonify({"error": "Select an existing .csv file."}), 400
+    if not os.path.isdir(folder):
+        return jsonify({"error": "Select an existing image folder."}), 400
+    try:
+        images, missing, requested, patient_ids = load_images_from_csv(csv_path, folder)
+    except (ValueError, UnicodeError, csv.Error, OSError) as exc:
+        return jsonify({"error": f"Unable to read image selection CSV: {exc}"}), 400
+    if not images:
+        return jsonify({"error": f"No CSV filenames matched images in the selected folder ({len(missing)} unmatched)."}), 400
+    result = initialize_eye_queue(images, folder, patient_ids=patient_ids)
+    # Preserve errors/status codes from initialize_eye_queue.
+    if isinstance(result, tuple):
+        return result
+    payload = result.get_json()
+    payload.update({"requested": requested, "matched": len(images),
+                    "missing_count": len(missing), "missing_examples": missing[:8]})
+    return jsonify(payload)
 
 
 @app.route("/load_txt", methods=["POST"])
+
 def load_txt():
+
     if not current_grader():
+
         return jsonify({"error": "Please enter grader initials first."}), 400
+
     txt_path = request.get_json().get("path", "").strip()
+
     if not os.path.isfile(txt_path):
+
         return jsonify({"error": f"File not found: {txt_path}"}), 400
+
     if not txt_path.lower().endswith(".txt"):
+
         return jsonify({"error": "Expected a .txt file."}), 400
 
+
+
     images = load_images_from_txt(txt_path)
+
     if not images:
+
         return jsonify({"error": "No valid image paths found in that file."}), 400
+
     return initialize_eye_queue(images, os.path.dirname(txt_path))
 
 
-def initialize_eye_queue(images, source_folder):
-    groups = group_images_by_eye(images)
+
+
+
+def initialize_eye_queue(images, source_folder, patient_ids=None):
+
+    groups = group_images_by_eye(images, patient_ids=patient_ids)
+
     reviewed = load_reviewed_eye_keys()
+
     queue = [g for g in groups if g["review_key"] not in reviewed]
 
+
+
     STATE.update({
+
         "ready":            True,
+
         "image_folder":     source_folder,
+
         "queue":            queue,
+
         "total":            len(groups),
+
         "total_images":     len(images),
+
         "seen_count":       len(groups) - len(queue),
+
         "idx":              0,
+
         "photo_idx":        0,
+
         "current_masks":    {},
+
         "current_mask":     None,
+
         "current_image":    None,
+
         "current_variants": None,
+
     })
+
+
 
     if queue:
+
         try:
+
             load_current(STATE)
+
         except Exception as exc:
+
             import traceback
+
             traceback.print_exc()
+
             STATE["ready"] = False
+
             return jsonify({
+
                 "error": (
+
                     "Could not load/process the first eye: "
+
                     f"{queue[0]['eye_id']}: {type(exc).__name__}: {exc}"
+
                 )
+
             }), 500
 
+
+
     return jsonify({
+
         "total":        len(groups),
+
         "total_images": len(images),
+
         "seen":         len(groups) - len(queue),
+
         "remaining":    len(queue),
+
     })
+
+
+
 
 
 @app.route("/load_folder", methods=["POST"])
+
 def load_folder():
+
     if not current_grader():
+
         return jsonify({"error": "Please enter grader initials first."}), 400
+
     folder = request.get_json().get("folder", "").strip()
+
     if not os.path.isdir(folder):
+
         return jsonify({"error": f"Not a valid directory: {folder}"}), 400
 
+
+
     images = load_images_from_folder(folder)
+
     if not images:
+
         return jsonify({"error": "No images found in that folder."}), 400
+
     return initialize_eye_queue(images, folder)
 
 
+
+
+
 @app.route("/current")
+
 def current():
+
     s = STATE
+
     if not s.get("ready"):
+
         return jsonify({"done": False, "not_loaded": True})
+
     idx   = s["idx"]
+
     queue = s["queue"]
+
     if idx >= len(queue):
+
         return jsonify({"done": True, "message": f"All {s['total']} eyes reviewed!"})
 
+
+
     group = queue[idx]
+
     pidx = s.get("photo_idx", 0)
+
     img_path = group["images"][pidx]
+
     return jsonify({
+
         "done":        False,
+
         "eye_id":      group["eye_id"],
+
         "side":        group["side"],
+
         "filename":    os.path.basename(img_path),
+
         "photo_index": pidx,
+
         "images":      [{"index": i, "filename": os.path.basename(p)} for i, p in enumerate(group["images"])],
+
         "reviewed":    s["seen_count"] + idx,
+
         "remaining":   len(queue) - idx,
+
         "total":       s["total"],
+
         "grader":      current_grader(),
+
     })
 
 
+
+
+
 @app.route("/file")
+
 def serve_file():
+
     path = request.args.get("p", "")
+
     if not os.path.isfile(path):
+
         return "not found", 404
+
     return send_file(path)
+
+
+
 
 
 @app.route("/ref_img/<name>")
+
 def ref_img(name):
+
     path = REF_IMAGES.get(name)
+
     if not path or not os.path.isfile(path):
+
         print(f"Reference image not found: {name!r}. Searched SCRIPT_DIR={SCRIPT_DIR!r} and CWD={CWD!r}")
+
         return "not found", 404
+
     return send_file(path)
 
 
+
+
+
 @app.route("/thumbnail")
+
 def thumbnail():
+
     s = STATE
+
     if not s.get("ready") or s["idx"] >= len(s["queue"]):
+
         return "not found", 404
+
     try:
+
         i = int(request.args.get("i", "0"))
+
     except ValueError:
+
         return "bad index", 400
+
     group = s["queue"][s["idx"]]
+
     if i < 0 or i >= len(group["images"]):
+
         return "bad index", 400
+
     with Image.open(group["images"][i]) as im:
+
         im = ImageOps.exif_transpose(im).convert("RGB")
+
         im.thumbnail((220, 160))
+
         buf = io.BytesIO()
+
         im.save(buf, format="JPEG", quality=82)
+
         buf.seek(0)
+
     return send_file(buf, mimetype="image/jpeg")
 
 
+
+
+
 @app.route("/select_photo", methods=["POST"])
+
 def select_photo():
+
     s = STATE
+
     if not s.get("ready") or s["idx"] >= len(s["queue"]):
+
         return jsonify({"error": "No active eye."}), 400
+
     try:
+
         i = int(request.get_json().get("index", 0))
+
         group = s["queue"][s["idx"]]
+
         if i < 0 or i >= len(group["images"]):
+
             return jsonify({"error": "Photo index out of range."}), 400
+
         load_current_photo(s, i)
+
         return jsonify({"status": "ok", "index": i, "filename": os.path.basename(s["current_image"])})
+
     except Exception as exc:
+
         import traceback
+
         traceback.print_exc()
+
         return jsonify({"error": f"Could not load photo: {type(exc).__name__}: {exc}"}), 500
 
 
+
+
+
 @app.route("/image_variant")
+
 def image_variant():
+
     f        = request.args.get("f", "original")
+
     variants = STATE.get("current_variants")
+
     if not variants or f not in variants:
+
         return "not found", 404
+
     return send_file(io.BytesIO(variants[f]), mimetype="image/jpeg")
 
 
+
+
+
 @app.route("/mask_png")
+
 def mask_png():
+
     mask = STATE.get("current_mask")
+
     if mask is None:
+
         return "no mask", 404
+
     return send_file(mask_to_rgba_png_bytes(mask), mimetype="image/png")
+
+
+
 
 
 @app.route("/mask_edit", methods=["POST"])
+
 def mask_edit():
+
     data   = request.get_json()
+
     action = data["action"]
+
     s      = STATE
+
     mask   = s.get("current_mask")
+
     if mask is None:
+
         return "no mask", 404
 
+
+
     mask = mask.copy()
+
     H, W = mask.shape
 
+
+
     if action == "delete":
+
         x, y = int(data["x"]), int(data["y"])
+
         if 0 <= y < H and 0 <= x < W and mask[y, x] > 0:
+
             _, labels = cv.connectedComponents(mask)
+
             label = int(labels[y, x])
+
             if label > 0:
+
                 mask[labels == label] = 0
 
+
+
     elif action == "delete_box":
+
         x0 = max(0,     int(min(data["x0"], data["x1"])))
+
         y0 = max(0,     int(min(data["y0"], data["y1"])))
+
         x1 = min(W - 1, int(max(data["x0"], data["x1"])))
+
         y1 = min(H - 1, int(max(data["y0"], data["y1"])))
+
         _, labels = cv.connectedComponents(mask)
+
         box_labels = set(np.unique(labels[y0:y1 + 1, x0:x1 + 1])) - {0}
+
         for lbl in box_labels:
+
             mask[labels == lbl] = 0
 
+
+
     elif action == "add":
+
         cx = int(data["x"])
+
         cy = int(data["y"])
+
         r  = max(1, int(data.get("r", 10)))
+
         cv.circle(mask, (cx, cy), r, 1, -1)
 
+
+
     s["current_mask"] = mask
+
     if s.get("current_image"):
+
         s["current_masks"][s["current_image"]] = mask
+
     return send_file(mask_to_rgba_png_bytes(mask), mimetype="image/png")
 
 
+
+
+
 @app.route("/decide", methods=["POST"])
+
 def decide():
+
     data   = request.get_json()
+
     action = data.get("action")
+
     s      = STATE
+
     idx    = s["idx"]
+
     queue  = s["queue"]
+
     if idx >= len(queue):
+
         return jsonify({"status": "done"})
 
+
+
     group = queue[idx]
+
     image_paths = list(group["images"])
+
     mask_paths = []
+
     grader = current_grader()
 
+
+
     if action == "keep":
+
         for img_path in image_paths:
+
             image_name = os.path.basename(img_path)
+
             img_out = os.path.join(IMAGES_OUT_DIR, image_name)
+
             shutil.copy2(img_path, img_out)
 
+
+
             mask = s.get("current_masks", {}).get(img_path)
+
             if mask is None:
+
                 mask = blank_mask_for_image(img_path)
+
             mask_name = mask_output_name(image_name, grader)
+
             mask_out = os.path.join(MASKS_OUT_DIR, mask_name)
+
             Image.fromarray((mask * 255).astype(np.uint8), mode="L").save(mask_out)
+
             mask_paths.append(mask_out)
+
             append_row(keep_csv_name(), img_path, mask_out)
 
+
+
         append_eye_grades_row(
+
             eye_id         = group["eye_id"],
+
             side           = group["side"],
+
             decision       = "keep",
+
             image_paths    = image_paths,
+
             mask_paths     = mask_paths,
+
             tf             = data.get("tf", False),
+
             confidence     = data.get("confidence", 0),
+
             notes          = data.get("notes", ""),
+
             ti             = data.get("ti", False),
+
             ti_confidence  = data.get("ti_confidence", None),
-        )
-    else:
-        for img_path in image_paths:
-            append_row(discard_csv_name(), img_path, "")
-        append_eye_grades_row(
-            eye_id      = group["eye_id"],
-            side        = group["side"],
-            decision    = "discard",
-            image_paths = image_paths,
-            mask_paths  = [],
+
         )
 
+    else:
+
+        for img_path in image_paths:
+
+            append_row(discard_csv_name(), img_path, "")
+
+        append_eye_grades_row(
+
+            eye_id      = group["eye_id"],
+
+            side        = group["side"],
+
+            decision    = "discard",
+
+            image_paths = image_paths,
+
+            mask_paths  = [],
+
+        )
+
+
+
     s["idx"] += 1
+
     if s["idx"] < len(queue):
+
         load_current(s)
+
+
 
     return jsonify({"status": "ok"})
 
 
+
+
+
 # ── Entry point ────────────────────────────────────────────────────────────────
 
+
+
 if __name__ == "__main__":
+
     ensure_output_dirs()
+
     print(f"Annotations output: {ANNOTATIONS_DIR}")
+
     print("Open http://localhost:8080")
+
     threading.Timer(1.0, lambda: webbrowser.open("http://localhost:8080")).start()
+
     app.run(host="127.0.0.1", port=8080, debug=False, threaded=True)
+
+
