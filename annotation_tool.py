@@ -64,7 +64,7 @@ from flask import Flask, jsonify, request, send_file
 
 CWD             = os.getcwd()
 
-ANNOTATIONS_DIR = os.path.join(CWD, "annotations")
+ANNOTATIONS_DIR = os.path.join(CWD, "annotations")  # updated when an image folder is selected
 
 IMAGES_OUT_DIR  = os.path.join(ANNOTATIONS_DIR, "images")
 
@@ -407,6 +407,24 @@ def compute_filter_variants(img_path: str) -> dict:
 
 # ── Setup ──────────────────────────────────────────────────────────────────────
 
+
+
+def set_annotation_output_folder(image_folder):
+    """Use first four characters of image folder basename for task-specific output.
+
+    Output stays beneath ./annotations/ in the launch directory. For instance,
+    /photos/Amhara2026 -> ./annotations/Amha_annotations/.
+    """
+    global ANNOTATIONS_DIR, IMAGES_OUT_DIR, MASKS_OUT_DIR
+    folder_name = os.path.basename(os.path.normpath(os.path.abspath(image_folder)))
+    if not folder_name:
+        raise ValueError("Cannot determine the image folder name")
+    output_name = f"{folder_name[:4]}_annotations"
+    ANNOTATIONS_DIR = os.path.join(CWD, "annotations", output_name)
+    IMAGES_OUT_DIR = os.path.join(ANNOTATIONS_DIR, "images")
+    MASKS_OUT_DIR = os.path.join(ANNOTATIONS_DIR, "masks")
+    ensure_output_dirs()
+    print(f"Annotations output: {ANNOTATIONS_DIR}", flush=True)
 
 
 def ensure_output_dirs():
@@ -3523,13 +3541,15 @@ def load_txt():
 
         return jsonify({"error": "No valid image paths found in that file."}), 400
 
-    return initialize_eye_queue(images, os.path.dirname(txt_path))
+    return initialize_eye_queue(images, os.path.dirname(os.path.abspath(images[0])))
 
 
 
 
 
 def initialize_eye_queue(images, source_folder, patient_ids=None, randomize_patients=False):
+
+    set_annotation_output_folder(source_folder)
 
     groups = group_images_by_eye(images, patient_ids=patient_ids)
 
@@ -4179,9 +4199,7 @@ def decide():
 
 if __name__ == "__main__":
 
-    ensure_output_dirs()
-
-    print(f"Annotations output: {ANNOTATIONS_DIR}")
+    print("Annotations output will be chosen from the loaded image folder")
 
     print("Open http://localhost:8080")
 
