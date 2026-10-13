@@ -39,6 +39,7 @@ import os
 import io
 
 import csv
+import random
 import tempfile
 
 import shutil
@@ -3444,7 +3445,7 @@ def load_csv():
         return jsonify({"error": f"Unable to read image selection CSV: {exc}"}), 400
     if not images:
         return jsonify({"error": f"No CSV filenames matched images in the selected folder ({len(missing)} unmatched)."}), 400
-    result = initialize_eye_queue(images, folder, patient_ids=patient_ids)
+    result = initialize_eye_queue(images, folder, patient_ids=patient_ids, randomize_patients=True)
     # Preserve errors/status codes from initialize_eye_queue.
     if isinstance(result, tuple):
         return result
@@ -3486,13 +3487,18 @@ def load_txt():
 
 
 
-def initialize_eye_queue(images, source_folder, patient_ids=None):
+def initialize_eye_queue(images, source_folder, patient_ids=None, randomize_patients=False):
 
     groups = group_images_by_eye(images, patient_ids=patient_ids)
 
     reviewed = load_reviewed_eye_keys()
 
     queue = [g for g in groups if g["review_key"] not in reviewed]
+
+    # Shuffle patient groups once when loading a CSV, not individual photos.
+    # Each patient's photos remain together, in filename order, in the carousel.
+    if randomize_patients:
+        random.shuffle(queue)
 
 
 
