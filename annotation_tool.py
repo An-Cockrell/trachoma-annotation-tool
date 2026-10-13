@@ -1517,6 +1517,7 @@ HTML = """\\
         <button id="bdisc" onclick="promptDecide('discard')">Discard (d)</button>
 
         <button id="bkeep" onclick="promptDecide('keep')" disabled>Keep (k)</button>
+        <button id="breview" class="btn-grey" onclick="reviewLastPatient()" style="padding:10px 16px;">Review Last Patient</button>
 
       </div>
 
@@ -1656,6 +1657,7 @@ HTML = """\\
 
   </div>
 
+  <button id="review-done" class="btn-grey" onclick="reviewLastPatient()" style="display:none;margin:14px auto;">Review Last Patient</button>
   <div id="done">
 
     <div id="done-msg"></div>
@@ -2252,6 +2254,7 @@ function startAnnotating(label, res) {
   document.getElementById('annotator').style.display = 'block';
 
   document.getElementById('done').style.display      = 'none';
+  updateReviewButton(false);
 
   canvas.style.display = 'block';
 
@@ -2264,6 +2267,27 @@ function startAnnotating(label, res) {
 }
 
 
+
+function updateReviewButton(enabled) {
+  const main = document.getElementById('breview');
+  const done = document.getElementById('review-done');
+  if (main) main.disabled = !enabled;
+  // The end-of-queue review button is controlled by load().
+}
+
+async function reviewLastPatient() {
+  if (pending) return;
+  const response = await fetch('/review_last', {method:'POST'});
+  const result = await response.json();
+  if (!response.ok || result.error) {
+    alert(result.error || 'Unable to review last patient.');
+    return;
+  }
+  document.getElementById('done').style.display = 'none';
+  document.getElementById('btns').style.display = 'flex';
+  canvas.style.display = 'block';
+  await load();
+}
 
 function showLoader() {
 
@@ -2730,6 +2754,7 @@ async function load() {
 
   const d = await fetch('/current').then(r => r.json());
 
+  updateReviewButton(!!d.can_review);
   if (d.done) {
 
     canvas.style.display = 'none';
@@ -2743,6 +2768,7 @@ async function load() {
     document.getElementById('grade-panel').style.display = 'none';
 
     document.getElementById('done').style.display        = 'block';
+    document.getElementById('review-done').style.display = d.can_review ? 'block' : 'none';
 
     document.getElementById('done-msg').textContent      = d.message;
 
@@ -2785,6 +2811,22 @@ async function load() {
   updateFilterUI();
 
   resetForm();
+  if (d.review_form) {
+    const f = d.review_form;
+    if (f.decision === 'keep') {
+      const tf = document.querySelector(`input[name="tf"][value="${f.tf ? 'true' : 'false'}"]`);
+      if (tf) tf.checked = true;
+      const confidence = document.querySelector(`input[name="confidence"][value="${f.confidence}"]`);
+      if (confidence) confidence.checked = true;
+      document.getElementById('notes-input').value = f.notes || '';
+      document.getElementById('ti-check').checked = !!f.ti;
+      if (f.ti_confidence !== null && f.ti_confidence !== undefined) {
+        const ti = document.querySelector(`input[name="ti_confidence"][value="${f.ti_confidence}"]`);
+        if (ti) ti.checked = true;
+      }
+    }
+    validateForm();
+  }
   liveEyeFollicleCount = 0;
   updateTFLabelColors(0);
 
@@ -3505,6 +3547,8 @@ def initialize_eye_queue(images, source_folder, patient_ids=None, randomize_pati
     STATE.update({
 
         "ready":            True,
+        "last_saved":       None,
+        "reviewing":        False,
 
         "image_folder":     source_folder,
 
@@ -3620,7 +3664,7 @@ def current():
 
     if idx >= len(queue):
 
-        return jsonify({"done": True, "message": f"All {s['total']} eyes reviewed!"})
+        return jsonify({"done": True, "message": f"All {s['total']} eyes reviewed!", "can_review": bool(s.get("last_saved"))})
 
 
 
@@ -3633,6 +3677,8 @@ def current():
     return jsonify({
 
         "done":        False,
+        "can_review": bool(s.get("last_saved")) and not s.get("reviewing", False),
+        "review_form": s["last_saved"]["form"] if s.get("reviewing") and s.get("last_saved") else None,
 
         "eye_id":      group["eye_id"],
 
@@ -3904,6 +3950,79 @@ def mask_edit():
 
 
 
+def remove_old_decision_rows(csv_path, key_field, key_values):
+    """Retain the newest matching row for each key; preserve other patients."""
+    if not os.path.isfile(csv_path):
+        return
+    with open(csv_path, newline='', encoding='utf-8-sig') as f:
+        reader = csv.DictReader(f)
+        columns = reader.fieldnames or []
+        rows = list(reader)
+    if key_field not in columns:
+        return
+    seen = set()
+    retained = []
+    for row in reversed(rows):
+        key = row.get(key_field, '')
+        if key in key_values:
+            if key in seen:
+                continue
+            seen.add(key)
+        retained.append(row)
+    retained.reverse()
+    fd, temp_path = tempfile.mkstemp(prefix='.review_', suffix='.csv', dir=ANNOTATIONS_DIR)
+    try:
+        with os.fdopen(fd, 'w', newline='', encoding='utf-8') as f:
+            writer = csv.DictWriter(f, fieldnames=columns, extrasaction='ignore')
+            writer.writeheader()
+            writer.writerows(retained)
+        os.replace(temp_path, csv_path)
+    finally:
+        if os.path.exists(temp_path):
+            os.unlink(temp_path)
+
+
+def remove_all_matching_rows(csv_path, key_field, key_values):
+    """Remove obsolete opposite-decision image rows on review."""
+    if not os.path.isfile(csv_path):
+        return
+    with open(csv_path, newline='', encoding='utf-8-sig') as f:
+        reader = csv.DictReader(f)
+        fields = reader.fieldnames or []
+        rows = [r for r in reader if r.get(key_field) not in key_values]
+    if not fields or key_field not in fields:
+        return
+    fd, tmp = tempfile.mkstemp(prefix='.review_', suffix='.csv', dir=ANNOTATIONS_DIR)
+    try:
+        with os.fdopen(fd, 'w', newline='', encoding='utf-8') as f:
+            writer = csv.DictWriter(f, fieldnames=fields, extrasaction='ignore')
+            writer.writeheader()
+            writer.writerows(rows)
+        os.replace(tmp, csv_path)
+    finally:
+        if os.path.exists(tmp):
+            os.unlink(tmp)
+
+
+@app.route('/review_last', methods=['POST'])
+def review_last():
+    s = STATE
+    prior = s.get('last_saved')
+    if not s.get('ready') or prior is None:
+        return jsonify({'error': 'No patient saved in this session to review.'}), 400
+    if s.get('reviewing'):
+        return jsonify({'error': 'Already reviewing the last patient.'}), 400
+    s['review_resume_idx'] = s['idx']
+    s['idx'] = prior['index']
+    load_current(s)
+    s['current_masks'] = {p: m.copy() for p, m in prior['masks'].items()}
+    current_image = s['current_image']
+    if current_image in s['current_masks']:
+        s['current_mask'] = s['current_masks'][current_image]
+    s['reviewing'] = True
+    return jsonify({'status': 'ok'})
+
+
 @app.route("/decide", methods=["POST"])
 
 def decide():
@@ -3919,7 +4038,6 @@ def decide():
     queue  = s["queue"]
 
     if idx >= len(queue):
-
         return jsonify({"status": "done"})
 
 
@@ -3933,8 +4051,29 @@ def decide():
     follicle_counts = {}
 
     grader = current_grader()
+    is_revision = bool(s.get('reviewing'))
+    prior = s.get('last_saved')
+    if action not in ('keep', 'discard'):
+        return jsonify({'error':'Invalid decision'}), 400
+    record = {
+        'index': idx,
+        'form': {'decision': action, 'tf': data.get('tf', False),
+                 'confidence': data.get('confidence', 0),
+                 'notes': data.get('notes', ''), 'ti': data.get('ti', False),
+                 'ti_confidence': data.get('ti_confidence')},
+        'masks': {p: m.copy() for p, m in s.get('current_masks', {}).items()},
+    }
 
-
+    # During a revision, delete the prior decision rows for this patient before
+    # writing the replacement. Otherwise the grades and keep/discard CSVs duplicate it.
+    if is_revision:
+        previous_paths = list(queue[prior['index']]['images']) if prior else image_paths
+        remove_all_matching_rows(
+            os.path.join(ANNOTATIONS_DIR, eye_grades_csv_name()),
+            'eye_id', {group['eye_id']})
+        for decision_csv in (keep_csv_name(), discard_csv_name()):
+            remove_all_matching_rows(os.path.join(ANNOTATIONS_DIR, decision_csv),
+                                     'image_path', set(previous_paths))
 
     if action == "keep":
 
@@ -4016,10 +4155,15 @@ def decide():
 
 
 
-    s["idx"] += 1
-
-    if s["idx"] < len(queue):
-
+    # Save the completed patient for immediate review. When editing the last
+    # patient, resume at the position we left, not at the reviewed patient's index.
+    s['last_saved'] = record
+    if is_revision:
+        s['idx'] = s.pop('review_resume_idx', idx + 1)
+        s['reviewing'] = False
+    else:
+        s['idx'] += 1
+    if s['idx'] < len(queue):
         load_current(s)
 
 
