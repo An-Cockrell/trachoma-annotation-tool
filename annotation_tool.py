@@ -39,6 +39,7 @@ import os
 import io
 
 import csv
+import tempfile
 
 import shutil
 
@@ -76,13 +77,14 @@ GRADES_CSV      = "grades.csv"            # legacy photo-level file; no longer w
 
 EYE_GRADES_CSV  = "eye_grades.csv"        # one row per eye review
 
-CSV_HEADER      = ["grader", "image_path", "mask_path"]
+CSV_HEADER      = ["grader", "image_path", "mask_path", "follicle_count"]
 
 EYE_GRADES_HEADER = [
 
     "grader", "eye_id", "side", "decision", "image_count", "image_paths", "mask_paths",
 
-    "tf", "confidence", "notes", "ti", "ti_confidence"
+    "tf", "confidence", "notes", "ti", "ti_confidence",
+    "annotated_filename", "follicle_count",
 
 ]
 
@@ -442,78 +444,110 @@ def load_seen():
 
 
 
-def append_row(csv_name, image_path, mask_path):
+def count_follicles(mask):
+    """Count distinct drawn regions in the final mask (8-connected)."""
+    if mask is None:
+        return 0
+    return int(cv.connectedComponents((mask > 0).astype(np.uint8), connectivity=8)[0] - 1)
 
+
+def ensure_csv_columns(fpath, required_columns):
+    """Upgrade an older CSV header without losing existing grading rows."""
+    if not os.path.exists(fpath) or os.path.getsize(fpath) == 0:
+        return
+    with open(fpath, newline="", encoding="utf-8-sig") as f:
+        reader = csv.DictReader(f)
+        old_columns = reader.fieldnames or []
+        if all(column in old_columns for column in required_columns):
+            return
+        rows = list(reader)
+    columns = old_columns + [column for column in required_columns if column not in old_columns]
+    fd, temp_path = tempfile.mkstemp(prefix=".grading_", suffix=".csv", dir=os.path.dirname(fpath))
+    try:
+        with os.fdopen(fd, "w", newline="", encoding="utf-8") as f:
+            writer = csv.DictWriter(f, fieldnames=columns)
+            writer.writeheader()
+            writer.writerows(rows)
+        os.replace(temp_path, fpath)
+    finally:
+        if os.path.exists(temp_path):
+            os.unlink(temp_path)
+
+
+def append_row(csv_name, image_path, mask_path, follicle_count=None):
     grader = current_grader()
-
-    fpath    = os.path.join(ANNOTATIONS_DIR, csv_name)
-
-    new_file = not os.path.exists(fpath)
-
-    with open(fpath, "a", newline="") as f:
-
+    fpath = os.path.join(ANNOTATIONS_DIR, csv_name)
+    ensure_csv_columns(fpath, CSV_HEADER)
+    new_file = not os.path.exists(fpath) or os.path.getsize(fpath) == 0
+    with open(fpath, "a", newline="", encoding="utf-8") as f:
         w = csv.DictWriter(f, fieldnames=CSV_HEADER)
-
         if new_file:
-
             w.writeheader()
-
-        w.writerow({"grader": grader, "image_path": image_path, "mask_path": mask_path or ""})
-
-
-
+        w.writerow({"grader": grader, "image_path": image_path,
+                    "mask_path": mask_path or "",
+                    "follicle_count": "" if follicle_count is None else follicle_count})
 
 
 def append_eye_grades_row(eye_id, side, decision, image_paths, mask_paths,
+                          tf=None, confidence=None, notes="", ti=None, ti_confidence=None,
+                          follicle_counts=None):
+    """Write one patient row including filenames and per-image follicle counts.
 
-                          tf=None, confidence=None, notes="", ti=None, ti_confidence=None):
+    Existing records are retained without attempting to recover historical counts.
+    """
+    grader = current_grader()
+    fpath = os.path.join(ANNOTATIONS_DIR, eye_grades_csv_name())
+    annotated = [(os.path.basename(path), int(count))
+                 for path, count in (follicle_counts or {}).items() if int(count) > 0]
+    row = {
+        "grader": grader,
+        "eye_id": eye_id,
+        "side": side or "",
+        "decision": decision,
+        "image_count": len(image_paths),
+        "image_paths": "|".join(image_paths),
+        "mask_paths": "|".join(mask_paths),
+        "tf": "" if tf is None else ("true" if tf else "false"),
+        "confidence": "" if confidence is None else str(confidence),
+        "notes": notes or "",
+        "ti": "" if ti is None else ("true" if ti else "false"),
+        "ti_confidence": "" if ti_confidence is None else str(ti_confidence),
+        "annotated_filename": "|".join(name for name, _ in annotated),
+        "follicle_count": "|".join(str(count) for _, count in annotated),
+    }
 
-    """Append one grading/decision row for an entire eye."""
+    # Preserve old grades, while ensuring the new fields exist in the header.
+    existing_rows = []
+    old_fields = []
+    if os.path.isfile(fpath) and os.path.getsize(fpath):
+        with open(fpath, newline="", encoding="utf-8-sig") as f:
+            reader = csv.DictReader(f)
+            old_fields = reader.fieldnames or []
+            existing_rows = list(reader)
 
-    grader   = current_grader()
+    columns = list(dict.fromkeys(EYE_GRADES_HEADER + old_fields))
+    fd, tmp_path = tempfile.mkstemp(prefix=".eye_grades_", suffix=".csv", dir=ANNOTATIONS_DIR)
+    try:
+        with os.fdopen(fd, "w", newline="", encoding="utf-8") as f:
+            writer = csv.DictWriter(f, fieldnames=columns, extrasaction="ignore")
+            writer.writeheader()
+            writer.writerows(existing_rows)
+            writer.writerow(row)
+        os.replace(tmp_path, fpath)
+    finally:
+        if os.path.exists(tmp_path):
+            os.unlink(tmp_path)
 
-    fpath    = os.path.join(ANNOTATIONS_DIR, eye_grades_csv_name())
-
-    new_file = not os.path.exists(fpath)
-
-    with open(fpath, "a", newline="") as f:
-
-        w = csv.DictWriter(f, fieldnames=EYE_GRADES_HEADER)
-
-        if new_file:
-
-            w.writeheader()
-
-        w.writerow({
-
-            "grader":         grader,
-
-            "eye_id":         eye_id,
-
-            "side":           side or "",
-
-            "decision":       decision,
-
-            "image_count":    len(image_paths),
-
-            "image_paths":    "|".join(image_paths),
-
-            "mask_paths":     "|".join(mask_paths),
-
-            "tf":             "" if tf is None else ("true" if tf else "false"),
-
-            "confidence":     "" if confidence is None else str(confidence),
-
-            "notes":          notes or "",
-
-            "ti":             "" if ti is None else ("true" if ti else "false"),
-
-            "ti_confidence":  "" if ti_confidence is None else str(ti_confidence),
-
-        })
-
-
-
+    # Read back the saved row, rather than assuming the write worked.
+    with open(fpath, newline="", encoding="utf-8-sig") as f:
+        saved = list(csv.DictReader(f))[-1]
+    for col in ("annotated_filename", "follicle_count"):
+        if saved.get(col) != row[col]:
+            raise RuntimeError(f"Grades CSV did not save {col}: {fpath}")
+    print(f"GRADES SAVED: {fpath} | patient={eye_id} | "
+          f"annotated_filename={saved['annotated_filename']!r} | "
+          f"follicle_count={saved['follicle_count']!r}", flush=True)
+    return row
 
 
 def load_reviewed_eye_keys():
@@ -3832,6 +3866,8 @@ def decide():
 
     mask_paths = []
 
+    follicle_counts = {}
+
     grader = current_grader()
 
 
@@ -3854,6 +3890,9 @@ def decide():
 
                 mask = blank_mask_for_image(img_path)
 
+            n_follicles = count_follicles(mask)
+            if n_follicles > 0:
+                follicle_counts[img_path] = n_follicles
             mask_name = mask_output_name(image_name, grader)
 
             mask_out = os.path.join(MASKS_OUT_DIR, mask_name)
@@ -3862,11 +3901,11 @@ def decide():
 
             mask_paths.append(mask_out)
 
-            append_row(keep_csv_name(), img_path, mask_out)
+            append_row(keep_csv_name(), img_path, mask_out, follicle_count=n_follicles)
 
 
 
-        append_eye_grades_row(
+        saved_grade = append_eye_grades_row(
 
             eye_id         = group["eye_id"],
 
@@ -3887,6 +3926,7 @@ def decide():
             ti             = data.get("ti", False),
 
             ti_confidence  = data.get("ti_confidence", None),
+            follicle_counts = follicle_counts,
 
         )
 
@@ -3920,10 +3960,9 @@ def decide():
 
 
 
-    return jsonify({"status": "ok"})
-
-
-
+    return jsonify({"status": "ok", "grades_csv": os.path.join(ANNOTATIONS_DIR, eye_grades_csv_name()),
+                    "annotated_filename": saved_grade["annotated_filename"] if action == "keep" else "",
+                    "follicle_count": saved_grade["follicle_count"] if action == "keep" else ""})
 
 
 # ── Entry point ────────────────────────────────────────────────────────────────
