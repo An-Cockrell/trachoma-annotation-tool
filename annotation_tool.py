@@ -1314,6 +1314,8 @@ HTML = """\\
 
 
 
+  .tf-count-label { font-size: .96em; font-weight: 700; transition: color .15s ease; }
+
   /* ── Grader modal ── */
 
   #grader-modal { position: fixed; inset: 0; background: rgba(0,0,0,0.72);
@@ -1535,11 +1537,13 @@ HTML = """\\
 
         <div class="radio-col">
 
-          <label><input type="radio" name="tf" value="true"> TF</label>
+          <label><input type="radio" name="tf" value="true"> <span id="tf-grade-label" class="tf-count-label" style="color:#f44336">TF</span></label>
 
-          <label><input type="radio" name="tf" value="false"> No TF</label>
+          <label><input type="radio" name="tf" value="false"> <span id="no-tf-grade-label" class="tf-count-label" style="color:#4CAF50">No TF</span></label>
 
         </div>
+
+        <div id="follicle-live" style="margin-top:12px; padding:10px 8px; background:#1a1a1a; border:1px solid #3a3a3a; border-radius:5px; color:#a8dfa9; font-size:.86em; line-height:1.5;">Follicles: 0 in this photo | 0 in this eye</div>
 
       </div>
 
@@ -2715,6 +2719,7 @@ async function loadPhotoAssets(preserveZoom = false) {
 
 
   redraw();
+  await refreshFollicleCount();
 
 }
 
@@ -2779,6 +2784,8 @@ async function load() {
   updateFilterUI();
 
   resetForm();
+  liveEyeFollicleCount = 0;
+  updateTFLabelColors(0);
 
 
 
@@ -2790,6 +2797,27 @@ async function load() {
 
 
 
+
+
+function updateTFLabelColors(count) {
+  const n = Number(count) || 0;
+  const tfLabel = document.getElementById('tf-grade-label');
+  const noTfLabel = document.getElementById('no-tf-grade-label');
+  if (tfLabel) tfLabel.style.color = n >= 5 ? '#4CAF50' : '#f44336';
+  if (noTfLabel) noTfLabel.style.color = n >= 5 ? '#f44336' : '#4CAF50';
+}
+
+let liveEyeFollicleCount = 0;
+
+async function refreshFollicleCount() {
+  const res = await fetch('/follicle_counts?t=' + Date.now());
+  if (!res.ok) return;
+  const counts = await res.json();
+  liveEyeFollicleCount = counts.eye_count;
+  updateTFLabelColors(liveEyeFollicleCount);
+  document.getElementById('follicle-live').textContent =
+    `Follicles: ${counts.photo_count} in this photo | ${counts.eye_count} in this eye`;
+}
 
 
 async function applyEdit(body) {
@@ -2815,6 +2843,7 @@ async function applyEdit(body) {
     maskImg = await loadImg(URL.createObjectURL(await resp.blob()));
 
     redraw();
+    await refreshFollicleCount();
 
   } finally {
 
@@ -2830,11 +2859,12 @@ let pendingAction = null;
 
 
 
-function promptDecide(action) {
+async function promptDecide(action) {
 
   // Block keep if mandatory grading fields are not filled
 
-  if (action === 'keep' && document.getElementById('bkeep').disabled) return;
+  if (pending || (action === 'keep' && document.getElementById('bkeep').disabled)) return;
+  if (action === 'keep') await refreshFollicleCount();
 
   pendingAction = action;
 
@@ -2844,13 +2874,21 @@ function promptDecide(action) {
 
   if (action === 'keep') {
 
-    msg.textContent      = 'Keep this image?';
+    const isTF = getTFValue() === 'true';
+    const inconsistent = (isTF && liveEyeFollicleCount < 5) || (!isTF && liveEyeFollicleCount >= 5);
+    msg.textContent = inconsistent
+      ? `Check grade: ${isTF ? 'TF' : 'No TF'} selected, but ${liveEyeFollicleCount} follicles annotated across this eye. Keep this grade?`
+      : 'Keep this eye?';
+    document.getElementById('confirm-sub').textContent = inconsistent
+      ? 'The five-follicle threshold does not match your grade. Confirm to save anyway, or go back to revise.'
+      : 'Enter confirm     Esc go back';
 
-    btn.style.background = '#4CAF50';
+    btn.style.background = inconsistent ? '#f44336' : '#4CAF50';
 
   } else {
 
-    msg.textContent      = 'Discard this image?';
+    msg.textContent      = 'Discard this eye?';
+    document.getElementById('confirm-sub').textContent = 'Enter confirm     Esc go back';
 
     btn.style.background = '#f44336';
 
@@ -2910,7 +2948,7 @@ async function decide(action) {
 
   }
 
-  await fetch('/decide', {
+  const response = await fetch('/decide', {
 
     method:  'POST',
 
@@ -2920,6 +2958,10 @@ async function decide(action) {
 
   });
 
+  if (!response.ok) {
+    alert('Could not save grading: ' + (await response.text()));
+    return;
+  }
   load();
 
 }
@@ -3754,6 +3796,22 @@ def mask_png():
 
 
 
+
+
+def current_follicle_counts():
+    """Live counts from current in-memory masks, including unsaved edits."""
+    s = STATE
+    masks = s.get("current_masks", {})
+    current_path = s.get("current_image")
+    group = s.get("queue", [])[s["idx"]] if s.get("ready") and s.get("idx", 0) < len(s.get("queue", [])) else None
+    paths = group["images"] if group else []
+    counts = {path: count_follicles(masks.get(path)) for path in paths}
+    return {"photo_count": counts.get(current_path, 0), "eye_count": sum(counts.values())}
+
+
+@app.route("/follicle_counts")
+def follicle_counts_live():
+    return jsonify(current_follicle_counts())
 
 
 @app.route("/mask_edit", methods=["POST"])
