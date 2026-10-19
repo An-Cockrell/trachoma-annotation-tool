@@ -41,6 +41,8 @@ import io
 import csv
 import random
 import tempfile
+import uuid
+from contextlib import contextmanager
 
 import shutil
 
@@ -58,7 +60,7 @@ import numpy as np
 
 from PIL import Image, ImageOps
 
-from flask import Flask, jsonify, request, send_file
+from flask import Flask, g, jsonify, request, send_file
 
 
 
@@ -161,6 +163,68 @@ app   = Flask(__name__)
 
 STATE = {"ready": False, "grader": ""}
 
+
+
+STATE_LOCK = threading.RLock()
+
+
+@app.before_request
+def lock_state():
+    STATE_LOCK.acquire()
+    g.state_locked = True
+    if request.method == "POST" and request.path in {"/mask_edit", "/decide", "/select_photo", "/review_last"}:
+        expected = (request.get_json(silent=True) or {}).get("context")
+        if expected != state_context():
+            return jsonify({"error": "The active photo changed. Reload before continuing."}), 409
+
+
+@app.teardown_request
+def unlock_state(error):
+    if g.pop("state_locked", False):
+        STATE_LOCK.release()
+
+
+def state_context():
+    return [STATE.get("generation"), STATE.get("idx"), STATE.get("photo_idx"), STATE.get("current_image")]
+
+
+@contextmanager
+def staged_save(image_paths):
+    """Stage outputs, then replace them with rollback on ordinary I/O failures."""
+    global ANNOTATIONS_DIR, IMAGES_OUT_DIR, MASKS_OUT_DIR
+    original = ANNOTATIONS_DIR, IMAGES_OUT_DIR, MASKS_OUT_DIR
+    with tempfile.TemporaryDirectory(prefix=".save_", dir=original[0]) as stage:
+        destinations = [os.path.join(original[0], name) for name in
+                        (keep_csv_name(), discard_csv_name(), eye_grades_csv_name())]
+        destinations += [os.path.join(original[1], os.path.basename(p)) for p in image_paths]
+        destinations += [os.path.join(original[2], mask_output_name(os.path.basename(p))) for p in image_paths]
+        pairs = [(dest, os.path.join(stage, os.path.relpath(dest, original[0]))) for dest in destinations]
+        for dest, temp in pairs:
+            os.makedirs(os.path.dirname(temp), exist_ok=True)
+            if os.path.isfile(dest):
+                shutil.copy2(dest, temp)
+        ANNOTATIONS_DIR, IMAGES_OUT_DIR, MASKS_OUT_DIR = stage, os.path.join(stage, "images"), os.path.join(stage, "masks")
+        try:
+            yield original
+        finally:
+            ANNOTATIONS_DIR, IMAGES_OUT_DIR, MASKS_OUT_DIR = original
+        backups = []
+        try:
+            for number, (dest, temp) in enumerate(pairs):
+                if not os.path.isfile(temp):
+                    continue
+                backup = os.path.join(stage, f"backup_{number}") if os.path.exists(dest) else None
+                if backup:
+                    shutil.copy2(dest, backup)
+                backups.append((dest, backup))
+                os.replace(temp, dest)
+        except Exception:
+            for dest, backup in reversed(backups):
+                if backup:
+                    os.replace(backup, dest)
+                elif os.path.exists(dest):
+                    os.unlink(dest)
+            raise
 
 
 def sanitize_grader_initials(initials):
@@ -385,7 +449,7 @@ def compute_filter_variants(img_path: str) -> dict:
 
     sharp = sharpen_pipeline(img_np)
 
-    gray  = grayscale_green_pipeline(img_np)
+    gray  = np.ascontiguousarray(sharp[:, :, 1])
 
     sat   = saturation_heatmap_pipeline(img_np)
 
@@ -498,8 +562,12 @@ def append_row(csv_name, image_path, mask_path, follicle_count=None):
     fpath = os.path.join(ANNOTATIONS_DIR, csv_name)
     ensure_csv_columns(fpath, CSV_HEADER)
     new_file = not os.path.exists(fpath) or os.path.getsize(fpath) == 0
+    columns = CSV_HEADER
+    if not new_file:
+        with open(fpath, newline="", encoding="utf-8-sig") as f:
+            columns = next(csv.reader(f))
     with open(fpath, "a", newline="", encoding="utf-8") as f:
-        w = csv.DictWriter(f, fieldnames=CSV_HEADER)
+        w = csv.DictWriter(f, fieldnames=columns)
         if new_file:
             w.writeheader()
         w.writerow({"grader": grader, "image_path": image_path,
@@ -535,37 +603,17 @@ def append_eye_grades_row(eye_id, side, decision, image_paths, mask_paths,
         "follicle_count": "|".join(str(count) for _, count in annotated),
     }
 
-    # Preserve old grades, while ensuring the new fields exist in the header.
-    existing_rows = []
-    old_fields = []
-    if os.path.isfile(fpath) and os.path.getsize(fpath):
+    ensure_csv_columns(fpath, EYE_GRADES_HEADER)
+    new_file = not os.path.exists(fpath) or os.path.getsize(fpath) == 0
+    columns = EYE_GRADES_HEADER
+    if not new_file:
         with open(fpath, newline="", encoding="utf-8-sig") as f:
-            reader = csv.DictReader(f)
-            old_fields = reader.fieldnames or []
-            existing_rows = list(reader)
-
-    columns = list(dict.fromkeys(EYE_GRADES_HEADER + old_fields))
-    fd, tmp_path = tempfile.mkstemp(prefix=".eye_grades_", suffix=".csv", dir=ANNOTATIONS_DIR)
-    try:
-        with os.fdopen(fd, "w", newline="", encoding="utf-8") as f:
-            writer = csv.DictWriter(f, fieldnames=columns, extrasaction="ignore")
+            columns = next(csv.reader(f))
+    with open(fpath, "a", newline="", encoding="utf-8") as f:
+        writer = csv.DictWriter(f, fieldnames=columns)
+        if new_file:
             writer.writeheader()
-            writer.writerows(existing_rows)
-            writer.writerow(row)
-        os.replace(tmp_path, fpath)
-    finally:
-        if os.path.exists(tmp_path):
-            os.unlink(tmp_path)
-
-    # Read back the saved row, rather than assuming the write worked.
-    with open(fpath, newline="", encoding="utf-8-sig") as f:
-        saved = list(csv.DictReader(f))[-1]
-    for col in ("annotated_filename", "follicle_count"):
-        if saved.get(col) != row[col]:
-            raise RuntimeError(f"Grades CSV did not save {col}: {fpath}")
-    print(f"GRADES SAVED: {fpath} | patient={eye_id} | "
-          f"annotated_filename={saved['annotated_filename']!r} | "
-          f"follicle_count={saved['follicle_count']!r}", flush=True)
+        writer.writerow(row)
     return row
 
 
@@ -885,6 +933,11 @@ def load_current_photo(s, photo_idx=None):
 
 
 
+    cache = s.setdefault("variant_cache", {})
+    if img_path not in cache:
+        cache[img_path] = compute_filter_variants(img_path)
+
+    s["generation"] = uuid.uuid4().hex
     s["photo_idx"] = photo_idx
 
     s["current_image"] = img_path
@@ -895,7 +948,7 @@ def load_current_photo(s, photo_idx=None):
 
     s["current_mask"] = s["current_masks"][img_path]
 
-    s["current_variants"] = compute_filter_variants(img_path)
+    s["current_variants"] = cache[img_path]
 
 
 
@@ -905,6 +958,8 @@ def load_current(s):
 
     """Initialize the current eye and load its first photo."""
 
+    s.pop("load_error", None)
+    s["variant_cache"] = {}
     s["photo_idx"] = 0
 
     s["current_masks"] = {}
@@ -1755,6 +1810,7 @@ let deleteBoxAnchor    = null;
 let viewPanAnchor      = null;
 
 let pending            = false;
+let activeContext = null;
 
 const DRAG_THRESHOLD   = 5;
 
@@ -2255,7 +2311,9 @@ async function loadTxt(path) {
 
 
 
-function startAnnotating(label, res) {
+async function startAnnotating(label, res) {
+  pending = true;
+  try {
 
   document.getElementById('folder-stats').textContent =
 
@@ -2280,8 +2338,8 @@ function startAnnotating(label, res) {
 
   document.getElementById('grade-panel').style.display = 'block';
 
-  load();
-
+  await load();
+  } finally { pending = false; }
 }
 
 
@@ -2293,9 +2351,20 @@ function updateReviewButton(enabled) {
   // The end-of-queue review button is controlled by load().
 }
 
+function readForm() {
+  const ti = document.querySelector('input[name="ti_confidence"]:checked');
+  return {decision:'keep', tf:getTFValue() === null ? null : getTFValue() === 'true',
+    confidence:getConfidenceValue(), notes:document.getElementById('notes-input').value,
+    ti:document.getElementById('ti-check').checked, ti_confidence:ti ? ti.value : null};
+}
+
 async function reviewLastPatient() {
   if (pending) return;
-  const response = await fetch('/review_last', {method:'POST'});
+  pending = true;
+  try {
+
+
+  const response = await fetch('/review_last', {method:'POST', headers:{'Content-Type':'application/json'}, body:JSON.stringify({context:activeContext, form:readForm()})});
   const result = await response.json();
   if (!response.ok || result.error) {
     alert(result.error || 'Unable to review last patient.');
@@ -2305,6 +2374,12 @@ async function reviewLastPatient() {
   document.getElementById('btns').style.display = 'flex';
   canvas.style.display = 'block';
   await load();
+
+  } catch (error) {
+    canvas.style.display = 'none';
+    activeContext = null;
+    alert('Unable to complete the operation. Reload the image selection before continuing. ' + error);
+  } finally { pending = false; }
 }
 
 function showLoader() {
@@ -2324,6 +2399,12 @@ function showLoader() {
 // ── Utilities ────────────────────────────────────────────────────────────────
 
 
+
+async function loadBlobImage(blob) {
+  const url = URL.createObjectURL(blob);
+  try { return await loadImg(url); }
+  finally { URL.revokeObjectURL(url); }
+}
 
 function loadImg(src) {
 
@@ -2630,8 +2711,12 @@ function updateCarouselNav() {
 
 
 async function selectPhoto(i) {
+  if (pending) return;
+  pending = true;
+  try {
 
-  if (pending || i < 0 || i >= eyeImages.length || i === activePhotoIdx) return;
+
+  if (i < 0 || i >= eyeImages.length || i === activePhotoIdx) return;
 
   const resp = await fetch('/select_photo', {
 
@@ -2639,18 +2724,19 @@ async function selectPhoto(i) {
 
     headers: { 'Content-Type': 'application/json' },
 
-    body: JSON.stringify({ index: i }),
+    body: JSON.stringify({ index: i, context: activeContext }),
 
   });
 
   if (!resp.ok) {
 
-    console.error(await resp.text());
+    alert(await resp.text());
 
     return;
 
   }
 
+  activeContext = (await resp.json()).context;
   activePhotoIdx = i;
 
   updateCarouselNav();
@@ -2663,6 +2749,12 @@ async function selectPhoto(i) {
 
   await loadPhotoAssets(true);  // preserve current zoom while moving within the same eye
 
+
+  } catch (error) {
+    canvas.style.display = 'none';
+    activeContext = null;
+    alert('Unable to complete the operation. Reload the image selection before continuing. ' + error);
+  } finally { pending = false; }
 }
 
 
@@ -2683,7 +2775,7 @@ async function fetchMask() {
 
   if (!resp.ok) return null;
 
-  return loadImg(URL.createObjectURL(await resp.blob()));
+  return loadBlobImage(await resp.blob());
 
 }
 
@@ -2771,6 +2863,8 @@ async function loadPhotoAssets(preserveZoom = false) {
 async function load() {
 
   const d = await fetch('/current').then(r => r.json());
+  if (d.error) { alert(d.error); return; }
+  activeContext = d.context;
 
   updateReviewButton(!!d.can_review);
   if (d.done) {
@@ -2833,7 +2927,7 @@ async function load() {
     const f = d.review_form;
     if (f.decision === 'keep') {
       const tf = document.querySelector(`input[name="tf"][value="${f.tf ? 'true' : 'false'}"]`);
-      if (tf) tf.checked = true;
+      if (tf && f.tf !== null) tf.checked = true;
       const confidence = document.querySelector(`input[name="confidence"][value="${f.confidence}"]`);
       if (confidence) confidence.checked = true;
       document.getElementById('notes-input').value = f.notes || '';
@@ -2895,13 +2989,13 @@ async function applyEdit(body) {
 
       headers: { 'Content-Type': 'application/json' },
 
-      body:    JSON.stringify(body),
+      body:    JSON.stringify({...body, context: activeContext}),
 
     });
 
     if (!resp.ok) return;
 
-    maskImg = await loadImg(URL.createObjectURL(await resp.blob()));
+    maskImg = await loadBlobImage(await resp.blob());
 
     redraw();
     await refreshFollicleCount();
@@ -2986,6 +3080,10 @@ function confirmDecide() {
 
 
 async function decide(action) {
+  if (pending) return;
+  pending = true;
+  try {
+
 
   dragStart       = null;
 
@@ -3015,7 +3113,7 @@ async function decide(action) {
 
     headers: { 'Content-Type': 'application/json' },
 
-    body:    JSON.stringify(body),
+    body:    JSON.stringify({...body, context: activeContext}),
 
   });
 
@@ -3023,8 +3121,14 @@ async function decide(action) {
     alert('Could not save grading: ' + (await response.text()));
     return;
   }
-  load();
+  await load();
 
+
+  } catch (error) {
+    canvas.style.display = 'none';
+    activeContext = null;
+    alert('Unable to complete the operation. Reload the image selection before continuing. ' + error);
+  } finally { pending = false; }
 }
 
 
@@ -3547,11 +3651,45 @@ def load_txt():
 
 
 
+def check_existing_output_collisions(images, groups, source_folder):
+    """Reject reuse of an existing export name for a different source image."""
+    folder_name = os.path.basename(os.path.normpath(os.path.abspath(source_folder)))
+    output = os.path.join(CWD, "annotations", f"{folder_name[:4]}_annotations")
+    if not os.path.isdir(output):
+        return
+    names = {os.path.basename(p).casefold(): os.path.abspath(p) for p in images}
+    masks = {mask_output_name(os.path.basename(p)).casefold(): os.path.abspath(p) for p in images}
+    identities = {g['review_key']: {os.path.abspath(os.path.dirname(p)) for p in g['images']} for g in groups}
+    for entry in os.scandir(output):
+        if not entry.is_file() or not entry.name.lower().endswith('.csv'):
+            continue
+        with open(entry.path, newline='', encoding='utf-8-sig') as file:
+            for row in csv.DictReader(file):
+                paths = (row.get('image_paths') or row.get('image_path') or '').split('|')
+                for path in filter(None, paths):
+                    path = os.path.abspath(path)
+                    name = os.path.basename(path).casefold()
+                    mask = mask_output_name(os.path.basename(path)).casefold()
+                    if (name in names and names[name] != path) or (mask in masks and masks[mask] != path):
+                        raise ValueError("An existing export uses the same filename for a different source image.")
+                key = (row.get('eye_id'), (row.get('side') or '').upper())
+                if key in identities and any(os.path.abspath(os.path.dirname(p)) not in identities[key] for p in paths if p):
+                    raise ValueError("An existing review identity belongs to a different source folder.")
+
+
 def initialize_eye_queue(images, source_folder, patient_ids=None, randomize_patients=False):
 
-    set_annotation_output_folder(source_folder)
-
     groups = group_images_by_eye(images, patient_ids=patient_ids)
+    for names in ([os.path.basename(p).casefold() for p in images],
+                  [mask_output_name(os.path.basename(p)).casefold() for p in images],
+                  [g["review_key"] for g in groups]):
+        if len(names) != len(set(names)):
+            return jsonify({"error": "Duplicate export filenames or review identities. Select images with unique names and identities."}), 400
+    try:
+        check_existing_output_collisions(images, groups, source_folder)
+    except (ValueError, OSError, csv.Error) as exc:
+        return jsonify({"error": str(exc)}), 400
+    set_annotation_output_folder(source_folder)
 
     reviewed = load_reviewed_eye_keys()
 
@@ -3567,6 +3705,9 @@ def initialize_eye_queue(images, source_folder, patient_ids=None, randomize_pati
     STATE.update({
 
         "ready":            True,
+        "load_error":       None,
+        "resume_form":      None,
+        "generation":       uuid.uuid4().hex,
         "last_saved":       None,
         "reviewing":        False,
 
@@ -3678,13 +3819,16 @@ def current():
 
         return jsonify({"done": False, "not_loaded": True})
 
+    if s.get("load_error"):
+        return jsonify({"error": s["load_error"]}), 500
+
     idx   = s["idx"]
 
     queue = s["queue"]
 
     if idx >= len(queue):
 
-        return jsonify({"done": True, "message": f"All {s['total']} eyes reviewed!", "can_review": bool(s.get("last_saved"))})
+        return jsonify({"context": state_context(), "done": True, "message": f"All {s['total']} eyes reviewed!", "can_review": bool(s.get("last_saved"))})
 
 
 
@@ -3696,9 +3840,10 @@ def current():
 
     return jsonify({
 
+        "context": state_context(),
         "done":        False,
         "can_review": bool(s.get("last_saved")) and not s.get("reviewing", False),
-        "review_form": s["last_saved"]["form"] if s.get("reviewing") and s.get("last_saved") else None,
+        "review_form": s["last_saved"]["form"] if s.get("reviewing") and s.get("last_saved") else s.pop("resume_form", None),
 
         "eye_id":      group["eye_id"],
 
@@ -3822,7 +3967,7 @@ def select_photo():
 
         load_current_photo(s, i)
 
-        return jsonify({"status": "ok", "index": i, "filename": os.path.basename(s["current_image"])})
+        return jsonify({"status": "ok", "index": i, "filename": os.path.basename(s["current_image"]), "context": state_context()})
 
     except Exception as exc:
 
@@ -4032,6 +4177,9 @@ def review_last():
         return jsonify({'error': 'No patient saved in this session to review.'}), 400
     if s.get('reviewing'):
         return jsonify({'error': 'Already reviewing the last patient.'}), 400
+    s['review_draft'] = {key: s.get(key) for key in
+                         ('photo_idx', 'current_image', 'current_mask', 'current_masks', 'current_variants', 'variant_cache', 'load_error')}
+    s['review_draft_form'] = (request.get_json(silent=True) or {}).get('form')
     s['review_resume_idx'] = s['idx']
     s['idx'] = prior['index']
     load_current(s)
@@ -4052,6 +4200,9 @@ def decide():
     action = data.get("action")
 
     s      = STATE
+
+    if s.get("load_error"):
+        return jsonify({"error": s["load_error"]}), 409
 
     idx    = s["idx"]
 
@@ -4084,94 +4235,96 @@ def decide():
         'masks': {p: m.copy() for p, m in s.get('current_masks', {}).items()},
     }
 
-    # During a revision, delete the prior decision rows for this patient before
-    # writing the replacement. Otherwise the grades and keep/discard CSVs duplicate it.
-    if is_revision:
-        previous_paths = list(queue[prior['index']]['images']) if prior else image_paths
-        remove_all_matching_rows(
-            os.path.join(ANNOTATIONS_DIR, eye_grades_csv_name()),
-            'eye_id', {group['eye_id']})
-        for decision_csv in (keep_csv_name(), discard_csv_name()):
-            remove_all_matching_rows(os.path.join(ANNOTATIONS_DIR, decision_csv),
-                                     'image_path', set(previous_paths))
+    with staged_save(image_paths if action == "keep" else []) as final_dirs:
+        # During a revision, delete the prior decision rows for this patient before
+        # writing the replacement. Otherwise the grades and keep/discard CSVs duplicate it.
+        if is_revision:
+            previous_paths = list(queue[prior['index']]['images']) if prior else image_paths
+            remove_all_matching_rows(
+                os.path.join(ANNOTATIONS_DIR, eye_grades_csv_name()),
+                'eye_id', {group['eye_id']})
+            for decision_csv in (keep_csv_name(), discard_csv_name()):
+                remove_all_matching_rows(os.path.join(ANNOTATIONS_DIR, decision_csv),
+                                         'image_path', set(previous_paths))
 
-    if action == "keep":
+        if action == "keep":
 
-        for img_path in image_paths:
+            for img_path in image_paths:
 
-            image_name = os.path.basename(img_path)
+                image_name = os.path.basename(img_path)
 
-            img_out = os.path.join(IMAGES_OUT_DIR, image_name)
+                img_out = os.path.join(IMAGES_OUT_DIR, image_name)
 
-            shutil.copy2(img_path, img_out)
-
-
-
-            mask = s.get("current_masks", {}).get(img_path)
-
-            if mask is None:
-
-                mask = blank_mask_for_image(img_path)
-
-            n_follicles = count_follicles(mask)
-            if n_follicles > 0:
-                follicle_counts[img_path] = n_follicles
-            mask_name = mask_output_name(image_name, grader)
-
-            mask_out = os.path.join(MASKS_OUT_DIR, mask_name)
-
-            Image.fromarray((mask * 255).astype(np.uint8), mode="L").save(mask_out)
-
-            mask_paths.append(mask_out)
-
-            append_row(keep_csv_name(), img_path, mask_out, follicle_count=n_follicles)
+                shutil.copy2(img_path, img_out)
 
 
 
-        saved_grade = append_eye_grades_row(
+                mask = s.get("current_masks", {}).get(img_path)
 
-            eye_id         = group["eye_id"],
+                if mask is None:
 
-            side           = group["side"],
+                    mask = blank_mask_for_image(img_path)
 
-            decision       = "keep",
+                n_follicles = count_follicles(mask)
+                if n_follicles > 0:
+                    follicle_counts[img_path] = n_follicles
+                mask_name = mask_output_name(image_name, grader)
 
-            image_paths    = image_paths,
+                mask_out = os.path.join(MASKS_OUT_DIR, mask_name)
 
-            mask_paths     = mask_paths,
+                Image.fromarray((mask * 255).astype(np.uint8), mode="L").save(mask_out)
 
-            tf             = data.get("tf", False),
+                final_mask_out = os.path.join(final_dirs[2], mask_name)
+                mask_paths.append(final_mask_out)
 
-            confidence     = data.get("confidence", 0),
+                append_row(keep_csv_name(), img_path, final_mask_out, follicle_count=n_follicles)
 
-            notes          = data.get("notes", ""),
 
-            ti             = data.get("ti", False),
 
-            ti_confidence  = data.get("ti_confidence", None),
-            follicle_counts = follicle_counts,
+            saved_grade = append_eye_grades_row(
 
-        )
+                eye_id         = group["eye_id"],
 
-    else:
+                side           = group["side"],
 
-        for img_path in image_paths:
+                decision       = "keep",
 
-            append_row(discard_csv_name(), img_path, "")
+                image_paths    = image_paths,
 
-        append_eye_grades_row(
+                mask_paths     = mask_paths,
 
-            eye_id      = group["eye_id"],
+                tf             = data.get("tf", False),
 
-            side        = group["side"],
+                confidence     = data.get("confidence", 0),
 
-            decision    = "discard",
+                notes          = data.get("notes", ""),
 
-            image_paths = image_paths,
+                ti             = data.get("ti", False),
 
-            mask_paths  = [],
+                ti_confidence  = data.get("ti_confidence", None),
+                follicle_counts = follicle_counts,
 
-        )
+            )
+
+        else:
+
+            for img_path in image_paths:
+
+                append_row(discard_csv_name(), img_path, "")
+
+            append_eye_grades_row(
+
+                eye_id      = group["eye_id"],
+
+                side        = group["side"],
+
+                decision    = "discard",
+
+                image_paths = image_paths,
+
+                mask_paths  = [],
+
+            )
 
 
 
@@ -4183,8 +4336,17 @@ def decide():
         s['reviewing'] = False
     else:
         s['idx'] += 1
-    if s['idx'] < len(queue):
-        load_current(s)
+    if is_revision:
+        s.update(s.pop('review_draft', {}))
+        s['resume_form'] = s.pop('review_draft_form', None)
+    elif s['idx'] < len(queue):
+        try:
+            load_current(s)
+        except Exception as exc:
+            s["load_error"] = f"Previous grade saved, but the next eye could not load: {exc}"
+            # The previous save succeeded; never report it as a failed save.
+            s['current_mask'] = None
+            s['current_variants'] = None
 
 
 
