@@ -22,6 +22,8 @@ Controls:
 
   a         — add mode: click+drag to draw a follicle circle
 
+  c         — caliper: draw a line to set reticule diameter to 0.022 × its length
+
   e         — erase mode: click a blob to erase it; drag a box to erase all inside
 
   g         — toggle mask overlay on/off
@@ -1533,6 +1535,9 @@ HTML = """\\
 
     <span>Mode: <span id="mode-badge" class="badge badge-add">ADD</span></span>
 
+    <button type="button" onclick="setEditMode('caliper')">Caliper (c)</button>
+    <span id="caliper-status">Caliper: draw a line; reticule diameter = 0.022 × length</span>
+
     <span>Mask: <span id="mask-badge" class="badge badge-on">ON</span></span>
 
     <span>Filter: <span id="filter-badge" class="badge badge-off">ORIGINAL</span></span>
@@ -1709,6 +1714,7 @@ HTML = """\\
     <span class="key-item"><kbd>v</kbd> view / pan</span>
 
     <span class="key-item"><kbd>a</kbd> add follicle</span>
+    <span class="key-item"><kbd>c</kbd> calibrate reticule diameter</span>
 
     <span class="key-item"><kbd>e</kbd> erase mode</span>
 
@@ -1811,6 +1817,26 @@ let viewPanAnchor      = null;
 
 let pending            = false;
 let activeContext = null;
+const calipers = new Map();
+let caliperStart = null;
+let reticulePos = null;
+
+function caliperKey() {
+  return JSON.stringify(activeContext && [activeContext[0], activeContext[3]]);
+}
+
+function calibratedRadius() {
+  const line = calipers.get(caliperKey());
+  return line ? Math.hypot(line.end.x - line.start.x, line.end.y - line.start.y) * 0.022 / 2 : null;
+}
+
+function setEditMode(mode) {
+  dragStart = addDragClientStart = deleteBoxAnchor = viewPanAnchor = caliperStart = reticulePos = null;
+  editMode = mode;
+  updateModeUI();
+  redraw();
+}
+
 
 const DRAG_THRESHOLD   = 5;
 
@@ -2444,7 +2470,7 @@ function clientToImage(e) {
 
 
 
-function redraw(circlePreview, boxPreview) {
+function redraw(circlePreview, boxPreview, linePreview) {
 
   ctx.clearRect(0, 0, canvas.width, canvas.height);
 
@@ -2452,6 +2478,26 @@ function redraw(circlePreview, boxPreview) {
 
   if (showMask && maskImg) ctx.drawImage(maskImg, 0, 0);
 
+  const radius = calibratedRadius();
+  document.getElementById('caliper-status').textContent = radius === null
+    ? 'Caliper: draw a line; reticule diameter = 0.022 × length'
+    : `Reticule diameter: ${(radius * 2).toFixed(2)} image px (0.022 × caliper)`;
+  const line = linePreview || (editMode === 'caliper' && calipers.get(caliperKey()));
+  if (line) {
+    ctx.beginPath();
+    ctx.moveTo(line.start.x, line.start.y);
+    ctx.lineTo(line.end.x, line.end.y);
+    ctx.strokeStyle = '#00ffff';
+    ctx.lineWidth = 2;
+    ctx.stroke();
+  }
+  if (!circlePreview && editMode === 'add' && reticulePos && radius !== null) {
+    ctx.beginPath();
+    ctx.arc(reticulePos.x, reticulePos.y, radius, 0, Math.PI * 2);
+    ctx.strokeStyle = '#00ffff';
+    ctx.lineWidth = 1;
+    ctx.stroke();
+  }
   if (circlePreview) {
 
     const { x, y, r } = circlePreview;
@@ -2500,7 +2546,11 @@ function updateModeUI() {
 
   const badge = document.getElementById('mode-badge');
 
-  if (editMode === 'delete') {
+  if (editMode === 'caliper') {
+    badge.textContent = 'CALIPER';
+    badge.className = 'badge badge-view';
+    canvas.style.cursor = 'crosshair';
+  } else if (editMode === 'delete') {
 
     badge.textContent   = 'ERASE';
 
@@ -2783,6 +2833,7 @@ async function fetchMask() {
 
 async function loadPhotoAssets(preserveZoom = false) {
 
+  dragStart = addDragClientStart = deleteBoxAnchor = viewPanAnchor = caliperStart = reticulePos = null;
   const savedZoomIndex = zoomIndex;
 
   const savedScrollLeft = viewport.scrollLeft;
@@ -3143,7 +3194,10 @@ canvas.addEventListener('mousedown', e => {
 
   const pos = clientToImage(e);
 
-  if (editMode === 'add') {
+  if (pending || !baseImg) return;
+  if (editMode === 'caliper') {
+    caliperStart = pos;
+  } else if (editMode === 'add') {
 
     dragStart = pos;
 
@@ -3177,7 +3231,12 @@ canvas.addEventListener('mousedown', e => {
 
 canvas.addEventListener('mousemove', e => {
 
-  if (editMode === 'add' && dragStart) {
+  if (editMode === 'caliper' && caliperStart) {
+    redraw(null, null, {start: caliperStart, end: clientToImage(e)});
+  } else if (editMode === 'add' && !dragStart) {
+    reticulePos = clientToImage(e);
+    redraw();
+  } else if (editMode === 'add' && dragStart) {
 
     const pos = clientToImage(e);
 
@@ -3225,11 +3284,23 @@ canvas.addEventListener('mousemove', e => {
 
 canvas.addEventListener('mouseup', e => {
 
-  if (editMode === 'add' && dragStart) {
+  if (e.button !== 0) return;
+  if (editMode === 'caliper' && caliperStart) {
+    const end = clientToImage(e);
+    if (Math.hypot(end.x - caliperStart.x, end.y - caliperStart.y) > 0) {
+      calipers.set(caliperKey(), {start: caliperStart, end});
+      setEditMode('add');
+      reticulePos = end;
+    }
+    caliperStart = null;
+    redraw();
+  } else if (editMode === 'add' && dragStart) {
 
     const pos = clientToImage(e);
-
-    const r   = Math.round(Math.hypot(pos.x - dragStart.x, pos.y - dragStart.y));
+    const isClick = addDragClientStart && Math.hypot(e.clientX - addDragClientStart.clientX, e.clientY - addDragClientStart.clientY) <= DRAG_THRESHOLD;
+    const radius = calibratedRadius();
+    const r = isClick && radius !== null ? Math.max(1, Math.round(radius))
+      : Math.round(Math.hypot(pos.x - dragStart.x, pos.y - dragStart.y));
 
     const cx  = dragStart.x;
 
@@ -3310,6 +3381,8 @@ canvas.addEventListener('mouseup', e => {
 
 
 canvas.addEventListener('mouseleave', () => {
+  caliperStart = reticulePos = null;
+  redraw();
 
   if (dragStart) {
 
@@ -3373,11 +3446,13 @@ document.addEventListener('keydown', e => {
 
       break;
 
-    case 'e': editMode = 'delete'; updateModeUI(); break;
+    case 'c': setEditMode('caliper'); break;
+    case 'Escape': setEditMode('view'); break;
+    case 'e': setEditMode('delete'); break;
 
-    case 'a': editMode = 'add';    updateModeUI(); break;
+    case 'a': setEditMode('add'); break;
 
-    case 'v': editMode = 'view';   updateModeUI(); break;
+    case 'v': setEditMode('view'); break;
 
     case 'k': promptDecide('keep');    break;   // blocked internally if form incomplete
 
